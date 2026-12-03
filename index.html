@@ -3631,11 +3631,12 @@ async function drawFallbackFromText(full, el){
   }
   if(!prompt) return false;
   setStatus("🎨 识别到画图请求，正在调用 CogView-3-Flash 生图…");
-  let ib = cfg.baseUrl, ik = cfg.apiKey;
-  if(!ib.includes("bigmodel")){
-    const bk = cfg.keyStore && cfg.keyStore["https://open.bigmodel.cn/api/paas/v4"];
-    if(bk){ ib = "https://open.bigmodel.cn/api/paas/v4"; ik = bk; }
-    else return false;
+  const PaaS = "https://open.bigmodel.cn/api/paas/v4";
+  let ib = String(cfg.baseUrl||"").replace(/\/+$/,""), ik = cfg.apiKey;
+  if(ib !== PaaS){
+    const bk = cfg.keyStore && cfg.keyStore[PaaS];
+    if(!bk) return false;
+    ib = PaaS; ik = bk;
   }
   try{
     const r = await fetch("/api/image",{method:"POST",headers:{"Content-Type":"application/json"},
@@ -3687,11 +3688,14 @@ async function generateImage(prompt){
     el.classList.remove("cursor");
     el.innerHTML = `<div style="font-size:12px;color:var(--dim);margin-bottom:8px;line-height:1.6">✍️ 画面描述：${esc(finalPrompt)}</div><div class="cursor">🎨 正在生成图片，请稍等（约 5-15 秒）…</div>`;
     setStatus("正在调用 CogView-3-Flash 生图…");
-    let ib = cfg.baseUrl, ik = cfg.apiKey;
-    if(!ib.includes("bigmodel")){
-      const bk = cfg.keyStore && cfg.keyStore["https://open.bigmodel.cn/api/paas/v4"];
-      if(bk){ ib = "https://open.bigmodel.cn/api/paas/v4"; ik = bk; }
-      else throw new Error("文生图需要智谱 Key（CogView-3-Flash 免费）：请到设置里选 GLM-Flash 填一次智谱 Key");
+    // 生图固定走智谱普通端点（CogView 不在 Coding Plan 模型列表里）：
+    // 当前是普通智谱就用当前 Key；当前是 Coding/其他平台则回退到之前存过的普通智谱 Key
+    const PaaS = "https://open.bigmodel.cn/api/paas/v4";
+    let ib = String(cfg.baseUrl||"").replace(/\/+$/,""), ik = cfg.apiKey;
+    if(ib !== PaaS){
+      const bk = cfg.keyStore && cfg.keyStore[PaaS];
+      if(!bk) throw new Error("文生图需要智谱普通 API Key（CogView-3-Flash，与 Coding Plan 是分开的两把）：请到设置里选「GLM-Flash（免费）」填一次智谱 Key");
+      ib = PaaS; ik = bk;
     }
     const r = await fetch("/api/image",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({baseUrl:ib, apiKey:ik, prompt:finalPrompt})});
@@ -3824,12 +3828,26 @@ function onSend(){
   if(attachments.length){
     const imgs = attachments.filter(a=>a.image);
     const texts = attachments.filter(a=>!a.image);
-    // 传图但当前模型不是视觉模型 → 自动切到免费视觉模型
-    if(imgs.length && cfg.baseUrl.includes("bigmodel") && !/(vl|4v|vision)/i.test(cfg.model)){
-      cfg.model = "glm-4v-flash";
-      localStorage.setItem("aria.cfg", JSON.stringify(cfg));
-      refreshCfg();
-      setStatus("检测到图片，已自动切换到免费视觉模型 glm-4v-flash 🖼️");
+    // 传图规则：当前模型能识别图片就直接用它（GLM-5.3-Flash 官方原生多模态，不跳 4v）；
+    // 当前模型不能识别 → 找免费视觉模型：智谱平台内切 glm-4v-flash；其他平台则成对切到智谱（需存过智谱 Key）
+    if(imgs.length && !/(vl|4v|6v|vision|glm-5\.3-flash|glm-5\.3-flashx|gemini|gpt-4o|claude)/i.test(cfg.model)){
+      if(cfg.baseUrl.includes("bigmodel")){
+        cfg.model = "glm-4v-flash";
+        localStorage.setItem("aria.cfg", JSON.stringify(cfg));
+        refreshCfg();
+        setStatus("当前模型不支持看图，已自动切换到免费视觉模型 glm-4v-flash 🖼️");
+      } else {
+        const PaaS = "https://open.bigmodel.cn/api/paas/v4";
+        const bk = cfg.keyStore && cfg.keyStore[PaaS];
+        if(bk){
+          cfg.baseUrl = PaaS; cfg.apiKey = bk; cfg.model = "glm-4v-flash";
+          localStorage.setItem("aria.cfg", JSON.stringify(cfg));
+          refreshCfg();
+          setStatus("当前平台模型不支持看图，已切换到智谱免费视觉模型 glm-4v-flash 🖼️（看完可在右下角切回）");
+        } else {
+          setStatus("当前模型不支持看图：请换支持视觉的模型，或在设置里存一次智谱 Key（glm-4v-flash 免费）", true);
+        }
+      }
     }
     let body = text;
     if(texts.length) body += "\n\n" + texts.map(a=>`【附件文件：${a.name}】\n<file>\n${a.text}\n</file>`).join("\n\n");
