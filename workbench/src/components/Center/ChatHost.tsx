@@ -2,13 +2,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { legacyConfig } from "../../lib/legacy";
 import {
   getBridgeActiveId,
+  getBridgeBusy,
   isChatReady,
   markChatFrameLoaded,
+  parseBranchSessionMessage,
   parseChatFileMessage,
   parseChatMessage,
+  parseChatStatusMessage,
   parseOpenFileMessage,
   requestOpenSession,
   setBridgeActiveId,
+  setBridgeBusy,
   setChatFrame,
   subscribeChatBridge,
 } from "../../lib/chatBridge";
@@ -21,8 +25,21 @@ import { LegacyMissing } from "./LegacyMissing";
 import { useLegacyAvailability } from "./useLegacyAvailability";
 
 export function ChatHost() {
-  const url = legacyConfig.chat;
-  const { status, recheck } = useLegacyAvailability(url, "chat");
+  // 首次挂载把当前会话拼进 iframe url（?sessionId=xxx）；
+  // 副本 bridge 读取该参数自动切到对应会话，sessionId 即后端 threadId
+  // （chat.html 的 /api/chat 请求体自带 sessionId: curId，见 index.html:3859）。
+  // 后续会话切换走 postMessage openSession，不重载 iframe。
+  // ⚠ url 必须只在挂载时计算一次（useState 惰性初始化）：此前写在函数体里，
+  // 每次渲染 Date.now() 都变 → React 视为 src 属性更新 → iframe 重新导航 →
+  // 正在流式的请求被掐断、聊天区闪一下、回复永远看不见（核心 bug）。
+  const [url] = useState(() => {
+    const initialActiveId = useWorkbench.getState().activeSessionId;
+    const cacheBust = `v=${Date.now()}`;
+    return initialActiveId
+      ? `${legacyConfig.chat}?sessionId=${encodeURIComponent(initialActiveId)}&${cacheBust}`
+      : `${legacyConfig.chat}?${cacheBust}`;
+  });
+  const { status, recheck } = useLegacyAvailability(legacyConfig.chat, "chat");
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [bridgeReady, setBridgeReady] = useState(() => isChatReady());
@@ -41,6 +58,24 @@ export function ChatHost() {
       const data = event.data;
       if (data && typeof data === "object" && data.__wb === 1 && data.type === "theme") {
         applyWorkbenchTheme(typeof data.theme === "string" ? data.theme : "");
+        return;
+      }
+
+      // 会话运行状态（只读探测事件）→ 左栏状态标签；桥只透传，不介入审批/消息流
+      const statusEvent = parseChatStatusMessage(event.data);
+      if (statusEvent) {
+        setBridgeBusy(statusEvent.state === "running" || statusEvent.state === "pending_approval");
+        useWorkbench
+          .getState()
+          .setSessionStatus(statusEvent.chatId || useWorkbench.getState().activeSessionId, statusEvent.state);
+        return;
+      }
+
+      // 问题3：旧页在消息上开分支 → 立即把工作台切到新分支，避免 follow effect 拽回父会话
+      const branch = parseBranchSessionMessage(event.data);
+      if (branch) {
+        setBridgeActiveId(branch.id);
+        useWorkbench.getState().adoptBranchSession(branch.id);
         return;
       }
 
@@ -87,6 +122,9 @@ export function ChatHost() {
   useEffect(() => {
     if (!bridgeReady || status !== "ready") return;
     if (!activeSessionId) return;
+    // 流式进行中禁止拽会话：openSession 会让旧页重渲染消息区，把正在流式的
+    // 回复气泡所在的 DOM 丢弃——表现为"回复看不见、请求被客户端掐断、运行中卡住"。
+    if (getBridgeBusy()) return;
     if (getBridgeActiveId() === activeSessionId) return;
     requestOpenSession(activeSessionId);
   }, [activeSessionId, bridgeReady, status]);

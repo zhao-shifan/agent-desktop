@@ -1,6 +1,8 @@
+import { useState } from "react";
 import { useWorkbench } from "../store/workbench";
 import { isChatReady, requestNewSession } from "../lib/chatBridge";
 import { openTerminal, resetLayout } from "../lib/dockController";
+import { DebugDialog } from "./DebugDialog";
 import {
   LayoutIcon,
   PanelIcon,
@@ -10,6 +12,7 @@ import {
 } from "./Icons";
 
 export function TopBar() {
+  const [debugOpen, setDebugOpen] = useState(false);
   const workspaces = useWorkbench((state) => state.workspaces);
   const activeWorkspaceId = useWorkbench((state) => state.activeWorkspaceId);
   const rightOpen = useWorkbench((state) => state.rightOpen);
@@ -23,6 +26,8 @@ export function TopBar() {
       ...useWorkbench.getState().center,
       mode: "chat",
     });
+    // 先清空工作台侧的会话选择，再让 iframe 新建——否则 follow effect 会把 iframe 拽回旧会话
+    useWorkbench.getState().beginNewChat();
     if (!isChatReady()) {
       useWorkbench.getState().notify("对话页还没加载完成，请稍后再试", "error");
       return;
@@ -81,6 +86,14 @@ export function TopBar() {
         <button
           type="button"
           className="wb-icon-btn"
+          title="调试信息（引擎 / 灰度开关，只读）"
+          onClick={() => setDebugOpen(true)}
+        >
+          <span className="wb-debug-glyph">🐞</span>
+        </button>
+        <button
+          type="button"
+          className="wb-icon-btn"
           title="打开网页终端"
           onClick={() => openTerminal()}
         >
@@ -102,6 +115,7 @@ export function TopBar() {
           <PanelIcon size={14} /> {rightOpen ? "收起预览" : "展开预览"}
         </button>
       </div>
+      {debugOpen ? <DebugDialog onClose={() => setDebugOpen(false)} /> : null}
     </header>
   );
 }

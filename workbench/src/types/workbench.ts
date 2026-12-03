@@ -54,6 +54,9 @@ export interface SessionMeta {
   source?: "legacy" | "seed";
 }
 
+/** 会话运行状态（前端内存态，来自 iframe 只读探测，刷新即清空） */
+export type SessionRunState = "idle" | "running" | "pending_approval" | "error";
+
 export interface WorkspaceMeta {
   id: string;
   name: string;
@@ -152,6 +155,8 @@ export interface WorkbenchStore {
   /** dockview 实例（不持久化），全局打开/关闭预览走它 */
   dockviewApi: DockviewApi | null;
   legacyStatus: Record<LegacyPageKey, LegacyStatus>;
+  /** 会话运行状态（前端内存态，不持久化；iframe 只读探测上报） */
+  sessionStatus: Record<string, SessionRunState>;
   toast: ToastState | null;
   confirm: ConfirmState | null;
   hydrated: boolean;
@@ -161,6 +166,10 @@ export interface WorkbenchStore {
   setCenter: (center: CenterState) => void;
   setRightOpen: (open: boolean) => void;
   syncLegacySessions: (sessions: SessionMeta[], activeId: string | null) => void;
+  /** 问题3：旧页在消息上开分支时，工作台立即跟随切到新分支（不等 1.2s 状态推送） */
+  adoptBranchSession: (id: string) => void;
+  /** 新对话：清空工作台侧会话选择，防止 follow effect 把 iframe 拽回旧会话 */
+  beginNewChat: () => void;
   renameSession: (id: string, title: string) => void;
   renameNode: (id: string, name: string) => void;
   moveNodes: (dragIds: string[], parentId: string | null, index: number) => void;
@@ -181,6 +190,8 @@ export interface WorkbenchStore {
   setDockviewApi: (api: DockviewApi | null) => void;
   setDockLayout: (layout: unknown | null) => void;
   setLegacyStatus: (page: LegacyPageKey, status: LegacyStatus) => void;
+  /** 记录 iframe 上报的会话运行状态；chatId 为空时落到当前会话 */
+  setSessionStatus: (chatId: string | null, state: SessionRunState) => void;
   notify: (message: string, tone?: ToastState["tone"]) => void;
   clearToast: () => void;
   setHydrated: (value: boolean) => void;

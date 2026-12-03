@@ -13,6 +13,7 @@ import type {
   LegacyPageKey,
   LegacyStatus,
   SessionMeta,
+  SessionRunState,
   WorkbenchStore,
   WorkspaceMeta,
   TreeNode,
@@ -251,6 +252,26 @@ export const useWorkbench = create<WorkbenchStore>()(
         }
       },
 
+      adoptBranchSession: (id) => {
+        // 问题3修复：branchMsg 只改 iframe 内 curId，此前工作台 activeSessionId 仍是父会话，
+        // ChatHost follow effect（依赖 bridge≠store）会立刻 requestOpenSession(父) 把 iframe
+        // 拽回去，表现为"建分支后跳回旧会话/树选中错乱"。这里立即跟随分支。
+        set({
+          activeSessionId: id,
+          selectedId: `sess:${id}`,
+          center: { mode: "chat" },
+        });
+      },
+
+      beginNewChat: () => {
+        // 新对话修复：旧页 newChat() 会把 curId 置空（index.html:2582），桥随后上报 activeId=null。
+        // 若工作台仍记着旧会话 A，ChatHost follow effect 会认定"漂移"并 requestOpenSession(A)，
+        // 把刚清空的 iframe 拽回旧会话——表现为"新对话变回旧对话/分支、反复弹跳闪烁"；
+        // 旧会话若在流式中，还会一直显示"运行中"、新输入被吞。这里先清空工作台侧选择，
+        // follow effect 的 `if (!activeSessionId) return` 守卫即可放行新对话状态。
+        set({ activeSessionId: null, selectedId: null, center: { mode: "chat" } });
+      },
+
       setCenter: (center) => set({ center }),
 
       setRightOpen: (open) => set({ rightOpen: open }),
@@ -260,6 +281,17 @@ export const useWorkbench = create<WorkbenchStore>()(
         const byId = new Map(state.sessions.map((session) => [session.id, session]));
         const next = incoming.map<SessionMeta>((session) => {
           const existing = byId.get(session.id);
+          // bridge 每 1.2s push 一次；字段没变的会话直接复用旧对象引用，
+          // 避免无谓换新 identity 触发整棵树重渲染（侧栏悬停闪烁诱因之一）。
+          if (
+            existing &&
+            existing.title === session.title &&
+            existing.pinned === session.pinned &&
+            existing.messages === session.messages &&
+            existing.updatedAt === session.updatedAt
+          ) {
+            return existing;
+          }
           return {
             ...session,
             workspaceId: existing?.workspaceId ?? state.activeWorkspaceId ?? MAIN_WORKSPACE_ID,
@@ -271,7 +303,11 @@ export const useWorkbench = create<WorkbenchStore>()(
         let selectedId = state.selectedId;
         let activeWorkspaceId = state.activeWorkspaceId;
 
-        if (activeId) {
+        // 只在「用户尚未选择会话」时跟随 iframe 的 activeId（首次同步/冷启动）。
+        // 用户在左栏点了会话后，iframe 应用切换有延迟，期间 bridge 仍会上报旧
+        // activeId——若无条件跟随会形成回环：store 被拽回旧会话 → ChatHost 再发
+        // openSession(旧) → 表现为「自动跳回最新会话 + 树闪烁」。故此处不再抢夺。
+        if (!activeSessionId && activeId) {
           const active = next.find((session) => session.id === activeId);
           if (active) {
             activeSessionId = active.id;
@@ -280,9 +316,26 @@ export const useWorkbench = create<WorkbenchStore>()(
               selectedId = `sess:${active.id}`;
             }
           }
-        } else {
-          activeSessionId = null;
-          if (selectedId?.startsWith("sess:")) selectedId = null;
+        }
+
+        // store 记的会话在 iframe 里已不存在（持久化的旧值/seed 值/已删会话）：
+        // 改为跟随 iframe 的实际会话，而不是留着死值让 ChatHost follow effect
+        // 反复 openSession(死值)——旧页找不到该会话、curId 与 store 永远对不上，
+        // 每次发送新消息都被拽回，表现为"新消息发到旧会话/回复被重渲染抹掉"。
+        if (
+          activeSessionId &&
+          !next.some((session) => session.id === activeSessionId) &&
+          activeId &&
+          next.some((session) => session.id === activeId)
+        ) {
+          const active = next.find((session) => session.id === activeId);
+          if (active) {
+            activeSessionId = active.id;
+            activeWorkspaceId = active.workspaceId;
+            if (!selectedId || selectedId.startsWith("sess:")) {
+              selectedId = `sess:${active.id}`;
+            }
+          }
         }
 
         if (selectedId?.startsWith("sess:")) {
@@ -293,7 +346,12 @@ export const useWorkbench = create<WorkbenchStore>()(
         }
 
         if (sameSessions(state.sessions, next)) {
-          set({ activeSessionId, selectedId, activeWorkspaceId });
+          // bridge 每 1.2s push 一次：只在字段真变化时 set，避免悬停时整树重渲染闪烁
+          const patch: Partial<WorkbenchStore> = {};
+          if (activeSessionId !== state.activeSessionId) patch.activeSessionId = activeSessionId;
+          if (selectedId !== state.selectedId) patch.selectedId = selectedId;
+          if (activeWorkspaceId !== state.activeWorkspaceId) patch.activeWorkspaceId = activeWorkspaceId;
+          if (Object.keys(patch).length) set(patch);
           return;
         }
 
@@ -656,6 +714,14 @@ export const useWorkbench = create<WorkbenchStore>()(
       setLegacyStatus: (page, status) => {
         if (get().legacyStatus[page] === status) return;
         set({ legacyStatus: { ...get().legacyStatus, [page]: status } });
+      },
+
+      setSessionStatus: (chatId, state) => {
+        // 前端内存态：待审批 / 运行中 / 失败 标记，页面刷新即消失（一期方案）
+        const target = chatId || get().activeSessionId;
+        if (!target) return;
+        const next = { ...get().sessionStatus, [target]: state };
+        set({ sessionStatus: next });
       },
 
       notify: (message, tone = "info") => {

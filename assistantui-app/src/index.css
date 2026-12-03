@@ -1,0 +1,21 @@
+@import "tailwindcss";
+
+/* ===== 工作台 Tailwind 基底（深色主题） =====
+   小凡聊天区的皮肤变量、毛玻璃、气泡等样式在 styles/theme.css（纯手写 CSS），
+   两套通过分层共存：Tailwind 管 UI 骨架，theme.css 管聊天氛围。 */
+@layer base {
+  :root {
+    --wb-border: rgba(231, 239, 236, 0.09);
+    --wb-panel: #15242a;
+    --wb-raised: #1b2f36;
+  }
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    background: #0f1b1e;
+    color: #e7efec;
+  }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "xiaofan-assistantui"
+version = "0.1.0"
+description = "小凡智能体桌面版（assistant-ui + LangGraph）"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "xiaofan_assistantui_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]

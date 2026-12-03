@@ -58,7 +58,10 @@ def _http(url, data=None, headers=None, timeout=25, retries=3):
             break
         except Exception as e:
             last_err = e
-            if attempt < 2:
+            # 注意：条件必须是"还有下一次尝试才重试"，否则最后一次失败不 raise，
+            # 循环走完后撞未赋值的 ctype 抛 UnboundLocalError（retries=1 时必现，
+            # 2026-12-03 方案A测试实证），导致上层把真实 HTTPError 吞掉
+            if attempt < max(1, retries) - 1:
                 time.sleep(0.6 * (attempt + 1))
             else:
                 raise
@@ -146,10 +149,10 @@ def _parse_baidu(page, count):
 
 
 # 免 Key 的多引擎：并发抓取后合并去重，任何一个源挂了都不影响整体
+# （2026-12-03 移除 ddg html 源：国内直连常超时，白占一个并发位）
 _SEARCH_SOURCES = [
     ("bing", "https://cn.bing.com/search?q=%s&setlang=zh-CN", _parse_bing),
     ("360", "https://www.so.com/s?q=%s", _parse_360),
-    ("ddg", "https://html.duckduckgo.com/html/?q=%s", _parse_ddg),
     ("baidu", "https://www.baidu.com/s?wd=%s", _parse_baidu),
 ]
 
@@ -160,12 +163,22 @@ def _norm_url(u):
     return u.rstrip("/").split("#")[0]
 
 
-def _multi_engine_search(query, count):
+def _multi_engine_search(query, count, time_range=None):
     q = urllib.parse.quote(query)
     results, seen = [], set()
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(_SEARCH_SOURCES))
-    futures = {ex.submit(_http, url % q, None, None, 8, 1): (name, parser)
-               for name, url, parser in _SEARCH_SOURCES}
+    futures = {}
+    for name, url, parser in _SEARCH_SOURCES:
+        u = url % q
+        # 时效筛选：请求阶段拼引擎原生时间参数；不支持的引擎（360）静默跳过
+        if time_range:
+            extra = _TIME_RANGE_ENGINE.get(name)
+            if extra:
+                try:
+                    u += extra(time_range)
+                except Exception:
+                    pass
+        futures[ex.submit(_http, u, None, None, 8, 1)] = (name, parser)
     # 用 wait 而不是 as_completed：超时只放弃未完成的源，已完成的结果照常收集
     # 单源 8s 不重试 / 整体 10s：搜索只是参考信息，不值得让用户等 20 秒（快优先）
     done, _ = concurrent.futures.wait(futures, timeout=10)
@@ -193,24 +206,6 @@ def _multi_engine_search(query, count):
     return results
 
 
-def _ddgs_search(query, count):
-    """DuckDuckGo ddgs 库（免费无 Key 兜底，第二优先级）。
-    实测国内直连 html.duckduckgo.com 常超时，故 timeout 压到 6s 快速失败，
-    让链路尽快落到内置爬虫，不拖慢整体。"""
-    from ddgs import DDGS
-    with DDGS(timeout=6) as d:
-        raw = list(d.text(query, region="cn-zh", max_results=count,
-                          backend="duckduckgo"))
-    out = []
-    for r in raw:
-        url = r.get("href") or r.get("url") or ""
-        if not url.startswith("http"):
-            continue
-        out.append({"title": (r.get("title") or "").strip(), "url": url,
-                    "snippet": (r.get("body") or "").strip()[:400]})
-    return out
-
-
 def _format_search_items(items):
     """统一结果格式：[{title,url,snippet}]，按说明书的返回契约。"""
     return [{"title": (it.get("title") or "").strip(),
@@ -219,67 +214,163 @@ def _format_search_items(items):
             for it in items if it.get("url", "").startswith("http")]
 
 
-def web_search(query, max_results=5, key="", count=None):
-    """联网搜索，降级链：Tavily（有Key）→ DuckDuckGo ddgs（免费）→ 内置多引擎爬虫。
+# ---- 方案A：Tavily 简易时间负缓存（不做三态熔断/半开探测，就是简单时间 ban）----
+# 依据：trace 2026-12-02 实证 web_search 恒定 25.9s = _http 默认 timeout=25 掐死
+# + 0.9s 兜底；且失败无缓存，下一请求重复等 25s。ban 只认 超时/连接失败/5xx，
+# 401/400 这类鉴权参数错误绝不 ban（直接抛出让用户检查 key）。
+from pathlib import Path as _Path
+
+_TAVILY_BAN_FILE = _Path(APP_ROOT) / "agent_data" / "cache" / "tavily_breaker.json"
+_TAVILY_BAN_SECONDS = 600   # 固定 10 分钟
+
+
+def _tavily_ban_until():
+    """读 ban 缓存，返回 ban_until 时间戳（未 ban 返回 0）。文件损坏当无 ban。"""
+    try:
+        with open(_TAVILY_BAN_FILE, "r", encoding="utf-8") as f:
+            return float(json.load(f).get("ban_until") or 0)
+    except Exception:
+        return 0
+
+
+def _tavily_set_ban(reason):
+    """写入 ban：now + 600s，自动创建目录。写失败不阻塞主流程。"""
+    try:
+        _TAVILY_BAN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(_TAVILY_BAN_FILE, "w", encoding="utf-8") as f:
+            json.dump({"ban_until": time.time() + _TAVILY_BAN_SECONDS,
+                       "reason": str(reason)[:200],
+                       "set_at": time.strftime("%Y-%m-%d %H:%M:%S")}, f,
+                      ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _tavily_err_kind(e):
+    """把 Tavily 异常归类：'ban'（超时/连接失败/5xx）| 'auth'（4xx 鉴权参数错）| 'other'。
+    依据 urllib 文档：HTTPError 带 .code；超时为 TimeoutError/socket.timeout；
+    连接失败为 ConnectionError 或 URLError.reason 里的 OSError。"""
+    if isinstance(e, urllib.error.HTTPError):
+        return "ban" if e.code >= 500 else "auth"      # 5xx=服务错误 ban；4xx=key/参数问题不 ban
+    if isinstance(e, (TimeoutError, ConnectionError)):
+        return "ban"
+    if isinstance(e, urllib.error.URLError):
+        reason = getattr(e, "reason", None)
+        if isinstance(reason, (TimeoutError, ConnectionError, OSError)):
+            return "ban"
+    return "other"   # 解析失败等：不 ban，照常降级兜底
+
+
+_TIME_RANGE_SECS = {"day": 86400, "week": 604800, "month": 2592000, "year": 31536000}
+# 各引擎时效筛选参数（请求阶段过滤，非结果排序）：
+# - bing: qft=interval"秒数"（官方时间筛选 URL 参数）
+# - baidu: gpc=stf=起,止|stftype=N（1天/2周/3月/4年，社区通用格式）
+# - 360: 无稳定公开参数 → 静默跳过（契约：不支持时不报错、不筛）
+_TIME_RANGE_ENGINE = {
+    # 注意 URL 里的 % 是字面字符（URL 编码），用 f-string 拼，别用 % 格式化
+    "bing": lambda tr: '&qft=interval%3D%22' + str(_TIME_RANGE_SECS[tr]) + '%22',
+    "baidu": lambda tr: '&gpc=%s' % urllib.parse.quote(
+        'stf=%d,%d|stftype=%d' % (
+            int(time.time()) - _TIME_RANGE_SECS[tr], int(time.time()),
+            {"day": 1, "week": 2, "month": 3, "year": 4}[tr])),
+}
+
+
+def web_search(query, max_results=5, key="", count=None, time_range=None):
+    """联网搜索，降级链：Tavily（有Key）→ 内置多引擎爬虫。
     返回 JSON 数组字符串，每项含 title/url/snippet；全部失败返回 "[]"。
-    count 为旧参数名，向后兼容；同关键词 10 分钟内复用缓存。"""
+    count 为旧参数名，向后兼容；同关键词 10 分钟内复用缓存。
+    time_range 可选时效筛选（day/week/month/year）：
+    - Tavily 原生透传；爬虫侧 bing/baidu 拼原生时间参数、360 静默跳过；
+    - 仅当显式传入时参与缓存 key（不传与旧缓存完全兼容）。
+    （2026-12-03 移除 DuckDuckGo ddgs 一级：国内直连恒超时，白等 6s 才降级）"""
     n = max_results if count is None else count
     n = max(1, min(int(n or 5), 10))
     if not (query or "").strip():
         return "[]"
     q = query.strip()
+    tr = time_range if time_range in _TIME_RANGE_SECS else None
 
     # ---- 查询缓存（10 分钟）：memcached/redis 的极简本地版，进程内字典即可 ----
+    # time_range 只在显式传入时参与 key：同一关键词「无筛选」和「时效筛选」
+    # 是不同结果集，混用会互相污染；不传时 key 与历史格式一致，兼容旧缓存。
     global _SEARCH_CACHE
     try:
         c_q, c_t, c_out = _SEARCH_CACHE
-        if c_q == (q, n) and time.time() - c_t < 600 and c_out:
+        if c_q == (q, n, tr) and time.time() - c_t < 600 and c_out:
             return c_out
     except NameError:
         pass
 
-    # ---- 第一优先：Tavily API（用户自行填写 Key）----
+    # ---- 第一优先：Tavily API（用户自行填写 Key；timeout=8 retries=1 + 时间 ban）----
     if key:
-        try:
-            body = json.dumps({"api_key": key, "query": q, "max_results": n,
-                               "include_answer": True}).encode()
-            data = json.loads(_http("https://api.tavily.com/search", data=body,
-                                    headers={"Content-Type": "application/json"}))
-            items = [{"title": r.get("title", ""), "url": r.get("url", ""),
-                      "snippet": str(r.get("content", ""))[:400]}
-                     for r in data.get("results", [])[:n]]
-            items = _format_search_items(items)
-            if items:
-                out = json.dumps(items, ensure_ascii=False)
-                _SEARCH_CACHE = ((q, n), time.time(), out)
-                return out
-        except Exception:
-            pass
+        ban_left = _tavily_ban_until() - time.time()
+        if ban_left > 0:
+            # ban 冷却期内：直接跳过 Tavily 落内置爬虫兜底
+            print(f"[web_search] Tavily 命中 ban 冷却（剩余 {int(ban_left)}s），跳过走 ddgs 兜底",
+                  flush=True)
+            trace_event("web_search", {"tavily": "ban_skipped",
+                                       "ban_left_s": round(ban_left), "q": q[:60]})
+        else:
+            print("[web_search] Tavily 发起请求（timeout=8, retries=1）", flush=True)
+            trace_event("web_search", {"tavily": "request",
+                                       "timeout": 8, "retries": 1, "q": q[:60]})
+            try:
+                body = json.dumps(
+                    dict({"api_key": key, "query": q, "max_results": n,
+                          "include_answer": True},
+                         **({"time_range": tr} if tr else {}))).encode()
+                data = json.loads(_http("https://api.tavily.com/search", data=body,
+                                        headers={"Content-Type": "application/json"},
+                                        timeout=8, retries=1))
+                items = [{"title": r.get("title", ""), "url": r.get("url", ""),
+                          "snippet": str(r.get("content", ""))[:400]}
+                         for r in data.get("results", [])[:n]]
+                items = _format_search_items(items)
+                if items:
+                    out = json.dumps(items, ensure_ascii=False)
+                    _SEARCH_CACHE = ((q, n, tr), time.time(), out)
+                    print("[web_search] Tavily 成功", flush=True)
+                    trace_event("web_search", {"tavily": "ok", "items": len(items),
+                                               "q": q[:60]})
+                    return out
+                # 请求成功但 0 条结果：不算失败，正常降级内置爬虫
+                print("[web_search] Tavily 返回 0 条，降级内置爬虫", flush=True)
+                trace_event("web_search", {"tavily": "empty", "q": q[:60]})
+            except Exception as e:
+                kind = _tavily_err_kind(e)
+                if kind == "auth":
+                    # 401/400 鉴权/参数错误：绝不 ban，直接抛出让用户检查 key
+                    print(f"[web_search] Tavily 鉴权/参数错误（{e}）：不 ban，直接抛出，"
+                          f"请检查 searchKey 是否正确/有额度", flush=True)
+                    trace_event("web_search", {"tavily": "auth_error",
+                                               "err": str(e)[:120], "q": q[:60]})
+                    raise
+                if kind == "ban":
+                    _tavily_set_ban(e)
+                    print(f"[web_search] Tavily 超时/连接失败/5xx（{e}）→ 触发 ban "
+                          f"{_TAVILY_BAN_SECONDS}s，降级兜底", flush=True)
+                    trace_event("web_search", {"tavily": "banned",
+                                               "err": str(e)[:120], "q": q[:60]})
+                else:
+                    # 解析失败等其他错误：不 ban，照常降级
+                    print(f"[web_search] Tavily 其他错误（{e}），不 ban，降级兜底",
+                          flush=True)
+                    trace_event("web_search", {"tavily": "other_error",
+                                               "err": str(e)[:120], "q": q[:60]})
 
-    # ---- 第二优先：DuckDuckGo ddgs（免费无 Key）----
+    # ---- 第二优先（原 ddgs 一级已移除）：内置多引擎爬虫 ----
+    # 移除依据（2026-12-03）：ddgs 国内直连恒超时（timeout=6 白等）后才降级，
+    # 拖慢每次无 Key 搜索；多引擎爬虫（bing/360/百度）国内可达，直接兜底。
     try:
-        items = _format_search_items(_ddgs_search(q, n))
+        items = _format_search_items(_multi_engine_search(q, n, time_range=tr))
         if items:
             out = json.dumps(items, ensure_ascii=False)
-            _SEARCH_CACHE = ((q, n), time.time(), out)
+            _SEARCH_CACHE = ((q, n, tr), time.time(), out)
             return out
     except Exception:
-        pass  # ddgs 被限流/超时 → 落到内置爬虫
-
-    # ---- 终极兜底：内置多引擎爬虫（bing/360/ddg html/百度，≤10s）----
-    try:
-        items = _multi_engine_search(q, n)
-    except Exception:
-        items = []
-    items = _format_search_items(items)[:n]
-    if not items:
-        return "[]"   # 说明书契约：全部检索链路失败 → 空数组
-    out = json.dumps(items, ensure_ascii=False)
-    try:
-        _SEARCH_CACHE = ((q, n), time.time(), out)
-    except NameError:
-        pass
-    return out
+        pass  # 爬虫失败 → 返回空数组
+    return "[]"   # 说明书契约：全部检索链路失败 → 空数组
 
 
 def _ip_loc():
@@ -373,7 +464,8 @@ def _geocode(city):
     def _query(name):
         url = "https://geocoding-api.open-meteo.com/v1/search?count=1&language=zh&format=json&name=" + \
               urllib.parse.quote(name)
-        data = json.loads(_http(url))
+        # timeout=10 retries=1：与 get_weather 同因，避免地理编码卡 80s
+        data = json.loads(_http(url, timeout=10, retries=1))
         results = data.get("results") or []
         if not results:
             return None
@@ -423,52 +515,104 @@ _WEATHER_CODES = {
 
 
 def get_weather(city="", days=3, lat=None, lon=None):
-    """天气：Open-Meteo（免 Key）。优先级：GPS 经纬度 > city > IP 定位。"""
-    days = max(1, min(int(days or 3), 7))
+    """天气：Open-Meteo（免 Key，纯内置 HTTP 直调，不经过任何 MCP/浏览器/网页导航）。
+    优先级：GPS 经纬度 > city 中文地名 geocoding > IP 定位。
+    所有异常（超时/5xx/网络/地名找不到）一律返回友好文案，绝不抛出打断 graph 流程。
+    _http 统一 timeout=10、retries=1（对齐 R4：单请求 ≤10s）。"""
+    def _friendly(msg):
+        return ("天气查询暂时失败：%s。请如实告诉用户现在拿不到天气数据，"
+                "建议稍后再试或直接说明具体失败原因，绝对禁止编造任何温度/天气数字。" % msg)
+
+    # ---- 入参规整 ----
+    try:
+        days = max(1, min(int(days or 3), 7))
+    except (TypeError, ValueError):
+        days = 3
     place, flat, flon = None, None, None
     try:
         if lat is not None and lon is not None and str(lat).strip() and str(lon).strip():
             flat, flon = float(lat), float(lon)
     except (TypeError, ValueError):
         flat = flon = None
+
+    # ---- ① 定位：GPS > 地名 geocoding > IP ----
     if flat is not None and -90 <= flat <= 90 and -180 <= flon <= 180:
         place = "GPS 定位（%.4f, %.4f）" % (flat, flon)
         lat, lon = flat, flon
-    elif city:
-        g = _geocode(city)
+    elif str(city or "").strip():
+        # R2 可观测埋点：上报地理编码段的 _http 实际参数（不改变任何业务逻辑）
+        trace_event("get_weather", {"stage": "geocode",
+                                    "timeout": 10, "retries": 1, "city": str(city)[:30]})
+        try:
+            g = _geocode(str(city).strip())
+        except Exception as e:
+            return _friendly("地理编码接口异常（%s）" % type(e).__name__)
         if not g:
-            return ("找不到城市：%s（地理编码接口没有命中该地名，可能写法太特殊）。"
-                    "请把真实情况告诉用户，可以请他换个写法（如「昌平」「北京市昌平区」）；"
+            return ("没查到城市「%s」：地理编码没有命中这个地名，可能是写法太特殊。"
+                    "请如实告知用户，并请他换个写法（如「昌平」「北京市昌平区」）；"
                     "绝对禁止自己编造温度或天气数据。" % city)
         place, lat, lon, country = g
         place = "%s（%s）" % (place, country or "")
     else:
         try:
             ip = _ip_loc()   # 2026-11-30 修复：改走 _ip_loc（ipip.net 首选 + 缓存）
-            if not ip:
-                return "没给城市，IP 定位也失败了，让用户直接说个城市名"
+            if not ip or ip[3] is None or ip[4] is None:
+                return "没有提供城市名，IP 定位也没能拿到经纬度，请用户直接说一个城市名。"
             lat, lon = ip[3], ip[4]
-            if lat is None:
-                return "没给城市，IP 定位拿到了城市但没拿到经纬度，请让用户直接说个城市名"
             place = "%s（IP 定位）" % (ip[0] or "当前位置")
         except Exception:
-            return "没给城市，IP 定位也失败了，让用户直接说个城市名"
+            return "没有提供城市名，IP 定位也失败了，请用户直接说一个城市名。"
 
+    # ---- ② forecast：当前实时 + 未来几天预报 ----
     url = ("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
-           "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
+           "&current=temperature_2m,relative_humidity_2m,apparent_temperature,"
+           "weather_code,wind_speed_10m,wind_direction_10m"
            "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
            "&timezone=auto&forecast_days=%d" % (lat, lon, days))
-    data = json.loads(_http(url))
+    # R2 可观测埋点：上报 forecast 段的 _http 实际参数（不改变任何业务逻辑）
+    trace_event("get_weather", {"stage": "forecast",
+                                "timeout": 10, "retries": 1, "place": str(place)[:30]})
+    try:
+        data = json.loads(_http(url, timeout=10, retries=1))
+    except urllib.error.HTTPError as e:
+        return _friendly("气象接口 HTTP %d（5xx=服务端故障）" % e.code if e.code >= 500
+                         else "气象接口 HTTP %d" % e.code)
+    except (TimeoutError, ConnectionError) as e:
+        return _friendly("气象接口连接%s（%s）" % (
+            "超时" if isinstance(e, TimeoutError) else "失败", type(e).__name__))
+    except urllib.error.URLError as e:
+        return _friendly("气象接口网络异常（%s）" % getattr(e, "reason", e))
+    except Exception as e:
+        return _friendly("接口返回解析失败（%s）" % type(e).__name__)
+
     cur = data.get("current") or {}
     daily = data.get("daily") or {}
-    lines = ["%s 当前天气：%s，%s℃，体感 %s℃，湿度 %s%%，风速 %s km/h" % (
+    if cur.get("temperature_2m") is None:
+        return _friendly("气象接口返回了空数据")
+
+    # ---- ③ 整理成通顺中文（风向 16 方位表）----
+    def _wind_dir(deg):
+        try:
+            deg = float(deg)
+        except (TypeError, ValueError):
+            return ""
+        names = ["北", "东北偏北", "东北", "东北偏东", "东", "东南偏东", "东南", "东南偏南",
+                 "南", "西南偏南", "西南", "西南偏西", "西", "西北偏西", "西北", "西北偏北"]
+        return names[int((deg % 360) / 22.5) % 16] + "风"
+
+    wd = _wind_dir(cur.get("wind_direction_10m"))
+    lines = ["%s当前天气：%s，气温 %.1f℃（体感 %.1f℃），相对湿度 %s%%，%s风速 %s km/h。" % (
         place,
         _WEATHER_CODES.get(cur.get("weather_code"), "未知"),
-        cur.get("temperature_2m"), cur.get("apparent_temperature"),
-        cur.get("relative_humidity_2m"), cur.get("wind_speed_10m"))]
+        float(cur.get("temperature_2m")), float(cur.get("apparent_temperature") or cur.get("temperature_2m")),
+        cur.get("relative_humidity_2m"),
+        ("%s " % wd) if wd else "",
+        cur.get("wind_speed_10m"))]
     dates = daily.get("time") or []
+    if dates:
+        lines.append("未来%s天预报：" % len(dates[:days]))
     for i, d in enumerate(dates[:days]):
-        lines.append("%s：%s，%s~%s℃，降水概率 %s%%" % (
+        lines.append("· %s：%s，最低 %s℃ ~ 最高 %s℃，降水概率 %s%%。" % (
             d,
             _WEATHER_CODES.get((daily.get("weather_code") or [None])[i], "未知"),
             (daily.get("temperature_2m_min") or [None])[i],
@@ -849,7 +993,7 @@ def fetch_url(url):
     if _is_private_host(host):
         return "被拒绝：不允许访问内网/本机地址（安全限制）"
     try:
-        raw = _http(url)
+        raw = _http(url, timeout=15, retries=1)   # 2026-12-03 收敛：原默认 25s×3 重试最坏 75s，卡死搜索链路
     except urllib.error.HTTPError as e:
         # 反爬/失效页：把 HTTP 状态码翻译成模型能理解并如实转述的话术，不让裸异常往上抛
         reason = {403: "该网站拒绝脚本访问（403，通常是反爬限制）",
@@ -1199,10 +1343,12 @@ def run_command(command, work_dir=""):
 TOOL_DEFS = [
     {"type": "function", "function": {
         "name": "web_search",
-        "description": "全网文本搜索工具，用于获取实时外部资料、查证事实。自动降级顺序：Tavily（用户填Key）> DuckDuckGo ddgs > 内置实验爬虫。全部失败返回空数组 []，每条包含 title、url、snippet。",
+        "description": "联网搜索公开网页资料，支持时效筛选。参数：query（必填）：搜索词；max_results（可选，默认 5）：返回结果数量；time_range（可选，枚举 day/week/month/year）：时效过滤，无时效需求不传。内部链路：优先 Tavily（配置 key），无 key 或 Tavily 失败自动降级到内置多源爬虫；返回 [{title,url,snippet}]，全部失败返回 []。",
         "parameters": {"type": "object", "properties": {
-            "query": {"type": "string", "description": "搜索关键词"},
-            "max_results": {"type": "integer", "description": "返回结果条数，默认 5"}},
+            "query": {"type": "string", "description": "搜索关键词（不要硬编码年份，时效交给 time_range）"},
+            "max_results": {"type": "integer", "description": "期望返回结果数量，默认 5"},
+            "time_range": {"type": "string", "enum": ["day", "week", "month", "year"],
+                           "description": "可选时效筛选：day=一天内 week=一周内 month=一月内 year=一年内。仅当用户有最新/近期/热点/新闻等时效诉求时传入；无时效要求不要传"}},
             "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "fetch_url",
@@ -1348,7 +1494,8 @@ def run_tool(call, perm=None):
             return web_search(args.get("query", ""),
                               args.get("max_results", 5),
                               perm.get("searchKey") or "",
-                              count=args.get("count"))
+                              count=args.get("count"),
+                              time_range=args.get("time_range"))
         if name == "fetch_url":
             return fetch_url(args.get("url", ""))
         if name == "read_file":

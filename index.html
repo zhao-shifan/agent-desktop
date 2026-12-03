@@ -1331,16 +1331,16 @@ function syncToolBtn(){
   const b = $("toolBtn"); if(!b) return;
   b.classList.toggle("on", toolsOn);
   const t = $("thinkBtn");
-  if(t) t.classList.toggle("on", !!(cfg && cfg.reasoning && cfg.reasoning !== "auto"));
+  if(t) t.classList.toggle("on", !!(cfg && cfg.reasoning && cfg.reasoning !== "auto" && cfg.reasoning !== "off"));
 }
 function toggleThink(){
   if(!cfg) cfg = {};
-  const on = !(cfg.reasoning && cfg.reasoning !== "auto");
-  cfg.reasoning = on ? "high" : "auto";
+  const on = !(cfg.reasoning && cfg.reasoning !== "auto" && cfg.reasoning !== "off");
+  cfg.reasoning = on ? "high" : "off";
   localStorage.setItem("aria.cfg", JSON.stringify(cfg));
   if($("fReason")) $("fReason").value = cfg.reasoning;
   syncToolBtn();
-  setStatus(on ? "🧠 深度思考：开（模型会先推理再回答）" : "🧠 深度思考：跟随模型默认");
+  setStatus(on ? "🧠 深度思考：开（模型会先推理再回答）" : "🧠 深度思考：关（明确下发 thinking disabled，不跟随模型默认）");
 }
 function toggleTools(){
   toolsOn = !toolsOn;
@@ -1777,6 +1777,28 @@ async function saveMcpConfig(){
     const keep = list.filter(m=>{ const o = owner(m); return !o || o === hk; });
     if(keep.length !== list.length){ cfg.modelsByUser[b] = keep; changed = true; }
   }
+  if(changed) localStorage.setItem("aria.cfg", JSON.stringify(cfg));
+})();
+
+/* 一次性迁移：清掉右下角过期记录——
+   ① glm-5.3-flash 已从免费款转为按量付费，从所有非 Coding 平台的记录里移除；
+   ② 免费款曾被旧 bug 误记到 Coding Plan 名下，Coding 分组只保留订阅真实返回并用过的模型。 */
+(function purgeStaleQuickModels(){
+  if(!cfg || !cfg.modelsByUser) return;
+  if(localStorage.getItem("aria.modelPurge.v1")) return;
+  const FREE = ["glm-4-flash", "glm-4.7-flash", "glm-4.6v-flash"];
+  let changed = false;
+  for(const b of Object.keys(cfg.modelsByUser)){
+    const isCoding = /\/coding\//.test(b);
+    const list = cfg.modelsByUser[b] || [];
+    const keep = list.filter(m=>{
+      if(!isCoding && m === "glm-5.3-flash") return false;  // 非 Coding 端点不再保留已转付费的旧免费款
+      if(isCoding && FREE.includes(m)) return false;        // Coding 端点不该有免费款
+      return true;
+    });
+    if(keep.length !== list.length){ cfg.modelsByUser[b] = keep; changed = true; }
+  }
+  localStorage.setItem("aria.modelPurge.v1", "1");
   if(changed) localStorage.setItem("aria.cfg", JSON.stringify(cfg));
 })();
 let chats = JSON.parse(localStorage.getItem("aria.chats")||"[]");
@@ -2329,8 +2351,12 @@ function clearKey(){
   if(cfg){
     if(cfg.keyStore) delete cfg.keyStore[base];
     if(cfg.modelsByBase) delete cfg.modelsByBase[base];
+    // 右下角同步移除：该平台“用过的模型”记录一并清掉，按钮不再显示旧模型名
+    if(cfg.modelsByUser) delete cfg.modelsByUser[base];
+    if(cfg.modelsByUser && !Object.keys(cfg.modelsByUser).length) delete cfg.modelsByUser;
     if(String(cfg.baseUrl||"").replace(/\/+$/,"") === base){
-      cfg.apiKey = "";   // 只断开 Key，地址/模型设置保留，填回 Key 即可恢复
+      cfg.apiKey = "";   // 只断开 Key，地址保留，填回 Key 即可恢复
+      cfg.model = "";    // Key 已清空，右下角按钮回到「未接入」，不再显示旧模型名
     }
     localStorage.setItem("aria.cfg", JSON.stringify(cfg));
   }
@@ -2397,6 +2423,11 @@ async function saveSettings(){
   cfg.keyStore = cfg.keyStore || {};
   if(key) cfg.keyStore[base] = key;
   cfg.modelsByBase = cfg.modelsByBase || {};
+  // 记进「用过的模型」：设置里保存的模型也要常驻右下角，切换后不消失（与点选下拉同等待遇）
+  cfg.modelsByUser = cfg.modelsByUser || {};
+  const _used = new Set(cfg.modelsByUser[base] || []);
+  _used.add(model);
+  cfg.modelsByUser[base] = [..._used].slice(-10);
   cfg.apiKey = key;   // 当前生效的 Key
   localStorage.setItem("aria.cfg", JSON.stringify(cfg));
   setTimeout(()=>{
@@ -2477,13 +2508,12 @@ function renderQuickModel(){
     const fetched = (cfg?.modelsByBase && cfg.modelsByBase[b]) || [];
     const preset = PRESETS.find(p=>p.base.replace(/\/+$/,"")===b);
     if(!fetched.length && !(b===curBase && cur) && !preset) continue;
-    // 下拉 = 免费款 + 用户在这个平台用过的模型 + 当前模型，切换后旧选项不消失
+    // 下拉 = 用户在这个平台保存并使用过的模型 + 当前模型；接口列表只留在设置的模型选择器里
     const used = (cfg?.modelsByUser && cfg.modelsByUser[b]) || [];
     const pool = new Set();
-    for(const m of fetched) if(FREE_MODELS.includes(m)) pool.add(m);
     for(const m of used) pool.add(m);
-    // 智谱固定展示两款免费模型（该平台不提供模型列表接口，拉不到也必须能选）
-    if(b.includes("open.bigmodel.cn")) FREE_MODELS.forEach(m=>pool.add(m));
+    // 仅普通 paas 端点固定展示两款免费模型（该端点拉不到列表也必须能选）
+    if(b.includes("open.bigmodel.cn") && !b.includes("/coding/")) FREE_MODELS.forEach(m=>pool.add(m));
     if(preset) pool.add(preset.model);
     if(b === curBase && cur) pool.add(cur);
     let models = [...pool];
@@ -3922,7 +3952,7 @@ async function sendStream(){
         const _luText = (typeof _lu?.content === "string" ? _lu.content : _lu?.content?.[0]?.text) || "";
         const trivial = /^(你好|您好|您好?呀|hi|hello|嗨|哈喽|halo|在吗|在么|在不在|谢谢|多谢|辛苦了|晚安|早安|午安|拜拜|再见|哈哈+|[嗯哦噢哇呃]+[~～!！?？。.\s]*)$/i.test(_luText.trim());
         if(trivial){
-          body.reasoning = "auto";   // 简单问候不开深度思考
+          body.reasoning = "off";    // 简单问候明确关思考（auto 会跟随模型默认=开，反而慢）
           if(!STANDALONE) delete body.tools;
           setStatus("⚡ 闲聊快车道：已跳过工具和深度思考");
         }

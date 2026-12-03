@@ -1,0 +1,220 @@
+/* ==========================================================
+   工作台补充件 —— 只放旧版 index.html 里没有的东西
+   （旧版的完整样式已整段搬进 xiaofan-original.css，勿在此重复定义）
+   ========================================================== */
+
+/* ---- 聊天主区高度链（旧版 .main 是 flex:1，但工作台在 Panel 内需显式 100%） ---- */
+.main {
+  height: 100%;
+  min-height: 0;
+}
+.chat {
+  min-height: 0;
+}
+
+/* ---- 分支切换器 ---- */
+.branch-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  color: var(--faint);
+  font-size: 12px;
+}
+.branch-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  border: 1px solid var(--line2);
+  background: var(--panel);
+  display: grid;
+  place-items: center;
+  color: var(--dim);
+  cursor: pointer;
+  transition: 0.15s;
+}
+.branch-btn:hover {
+  color: var(--accent2);
+  border-color: var(--accent);
+}
+.branch-num {
+  padding: 0 2px;
+  min-width: 34px;
+  text-align: center;
+}
+
+/* ---- 审批弹窗补充 ---- */
+.approval-tool {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--accent2);
+  border: 1px solid var(--line2);
+  background: var(--panel);
+  border-radius: 10px;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+}
+.approval-args {
+  background: var(--codebg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12px;
+  font-family: var(--mono);
+  color: var(--dim);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+/* ---- 工作台顶栏（旧版没有顶栏，本工作台新增，沿用旧板式） ---- */
+.wb-topbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(13, 14, 17, 0.6);
+  backdrop-filter: blur(18px);
+  position: relative;
+  z-index: 25;
+}
+.wb-topbar .wb-title {
+  font-family: var(--serif);
+  font-size: 14px;
+  letter-spacing: 0.12em;
+  color: var(--dim);
+}
+.wb-spacer {
+  flex: 1;
+}
+.wb-icon-btn {
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--dim);
+  cursor: pointer;
+  font-size: 12.5px;
+  transition: 0.15s;
+}
+.wb-icon-btn:hover {
+  color: var(--accent2);
+  border-color: var(--accent);
+  background: var(--accent-dim);
+}
+
+/* ---- 文件树 / 右面板容器（Tailwind 内联配色之外的兜底） ---- */
+.wb-panel {
+  background: rgba(23, 24, 29, 0.85);
+  backdrop-filter: blur(20px);
+  height: 100%;
+}
+
+/* ---- 壁纸网格（旧版 #wallGrid 是内联样式，这里补类） ---- */
+.wall-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.wall-thumb {
+  height: 84px;
+  border-radius: 10px;
+  border: 2px solid transparent;
+  cursor: pointer;
+  transition: 0.15s;
+  background: var(--bg2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--faint);
+}
+.wall-thumb:hover {
+  transform: translateY(-2px);
+  border-color: var(--accent);
+}
+.wall-thumb.on {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+/* ---- 滑杆行 ---- */
+.range-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.range-row input[type="range"] {
+  flex: 1;
+  accent-color: var(--accent);
+}
+.range-val {
+  font-size: 12px;
+  color: var(--accent2);
+  min-width: 44px;
+  text-align: right;
+}
+
+/* ---- MCP 行（React 版表单，旧版是写死的 DOM） ---- */
+.mcp-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.mcp-row input {
+  background: var(--bg2);
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  padding: 8px 11px;
+  color: var(--txt);
+  font: inherit;
+  font-size: 12.5px;
+  flex: 1;
+  min-width: 0;
+  outline: none;
+}
+.mcp-row input:focus {
+  border-color: var(--accent);
+}
+
+/* ---- 长会话虚拟滚动 ---- */
+.msg-list.virtual .msg {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
+/* ---- 生成中顶部细金光进度条 ---- */
+.running-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size: 50% 100%;
+  animation: wb-slide 1.4s linear infinite;
+  pointer-events: none;
+}
+@keyframes wb-slide {
+  from {
+    background-position: -50% 0;
+  }
+  to {
+    background-position: 150% 0;
+  }
+}
+
+/* ---- 响应式（旧版 760px 断点之上再做工作台收敛） ---- */
+@media (max-width: 1100px) {
+  .composer-wrap {
+    padding: 0 12px 16px;
+  }
+  .chat-inner {
+    padding: 0 12px;
+  }
+}

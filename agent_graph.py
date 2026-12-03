@@ -242,8 +242,17 @@ def _make_llm(cfg):
     if "bigmodel" in (cfg.get("base") or ""):
         if reasoning in ("off", "low", "medium", "high"):
             extra["thinking"] = {"type": "disabled" if reasoning == "off" else "enabled"}
-    elif reasoning not in ("auto", "off"):
-        extra["reasoning_effort"] = reasoning
+    else:
+        # DeepSeek 官方契约（2026-12-03 核对 api-docs.deepseek.com）：thinking 与
+        # reasoning_effort 都缺省时 thinking 默认 enabled——"off" 必须显式下发
+        # thinking disabled，否则"关深度思考"形同虚设。
+        # 适用范围：除 OpenAI 官方（对未知 body 字段直接 400）外的所有端点。
+        # 2026-12-03 trace 实证：用户走火山方舟 ark.cn-beijing.volces.com 的
+        # DeepSeek-V4.1-Flash，base 不含 "deepseek" 字样，按端点名门控会漏。
+        if reasoning == "off" and "api.openai.com" not in (cfg.get("base") or ""):
+            extra["thinking"] = {"type": "disabled"}
+        elif reasoning not in ("auto", "off"):
+            extra["reasoning_effort"] = reasoning
     kwargs = dict(
         base_url=cfg.get("base"),
         api_key=cfg.get("key") or "EMPTY",
@@ -256,6 +265,8 @@ def _make_llm(cfg):
     )
     if os.environ.get("XIAOFAN_RETRY_NATIVE", "0") == "1":
         kwargs["max_retries"] = 2     # 官方参数：SDK 内部按请求重试，流式安全
+    print(f"[LLM] base={cfg.get('base')} model={cfg.get('model')} "
+          f"reasoning={reasoning} extra={extra}", flush=True)
     cb = cfg.get("wb_callbacks")
     if cb is not None:
         kwargs["callbacks"] = [cb]    # 官方回调入口（会话级实例，见 run_chat）
@@ -292,6 +303,27 @@ def _execute_tool_call(tc, cfg, perm, executed_results, skip_legacy_approval=Fal
     tid0 = str(tc.get("id") or "")
     if tid0 in executed_results:
         return tc, fn.get("name"), executed_results[tid0]
+    # ---- 请求级工具预算（2026-12-03）：单次用户提问内 web_search≤6 次、
+    #      fetch_url≤4 次。trace 实证提示词预算拦不住总轮数（一轮 2 条守规，
+    #      但整题跑了 8 条搜索 16~18 轮），总时长被模型思考轮数放大，硬预算
+    #      直接在执行层拦截；超预算返回引导语，模型基于已有信息作答。
+    #      计数挂在 cfg（请求级 dict，prepare 每请求新建）上，跨轮累计。 ----
+    name0 = fn.get("name")
+    if name0 in ("web_search", "fetch_url"):
+        budget = cfg.setdefault("_tool_budget", {"web_search": 0, "fetch_url": 0})
+        caps = {"web_search": 6, "fetch_url": 4}
+        if budget.get(name0, 0) >= caps[name0]:
+            print(f"[预算] {name0} 超出单题上限 {caps[name0]} 次，拒绝执行", flush=True)
+            sse0 = cfg.get("sse")
+            if sse0:
+                sse0({"tool": {"id": tc.get("id"), "name": name0,
+                               "args": str(fn.get("arguments") or ""),
+                               "status": "budget_exceeded"}})
+            return (tc, name0,
+                    f"（{name0} 调用次数已达本次提问上限 {caps[name0]} 次。"
+                    f"禁止再调用任何搜索/抓取工具，请立即基于上面已获取的信息给出最佳回答；"
+                    f"确实缺失的关键信息如实说明即可。）")
+        budget[name0] = budget.get(name0, 0) + 1
     # ---- 改造项 2/4：回调上下文登记 + BaseTool 分发开关 ----
     cb = cfg.get("wb_callbacks")     # SSECallbackHandler 或 None
     base_tool = None

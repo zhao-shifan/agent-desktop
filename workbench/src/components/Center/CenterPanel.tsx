@@ -54,6 +54,8 @@ export function CenterPanel() {
     center.mode === "chat" ? legacyStatus.chat : center.mode === "agent" ? legacyStatus.agent : legacyStatus.api;
 
   const startNewChat = () => {
+    // 先清空工作台侧的会话选择，再让 iframe 新建——否则 follow effect 会把 iframe 拽回旧会话
+    useWorkbench.getState().beginNewChat();
     if (!isChatReady()) {
       useWorkbench.getState().notify("对话页还没加载完成，请稍后再试", "error");
       return;

@@ -222,7 +222,94 @@ const bridge = `
     }
   });
   window.__WB_CHAT_BRIDGE__ = { list: sessions, active: active, theme: theme, push: push, dispose: function () {} };
+  // 修复（问题3）：branchMsg 在旧页内开分支只改 curId，不发任何桥信号 → 1.2s 后
+  // 工作台 follow effect 会把 iframe 拽回父会话（分支状态错乱）。包一层把新分支 id 主动上报。
+  try {
+    if (typeof branchMsg === "function" && !window.__wbBranchPatched) {
+      window.__wbBranchPatched = true;
+      var rawBranch = branchMsg;
+      branchMsg = function (idx) {
+        var before = null;
+        try { before = curId || null; } catch (e) {}
+        var r = rawBranch.apply(this, arguments);
+        try {
+          if (curId && curId !== before) {
+            parent.postMessage({ __wb: WB, source: "chat", type: "branchSession", id: curId, parentId: before }, location.origin);
+            push();
+          }
+        } catch (e) {}
+        return r;
+      };
+    }
+  } catch (e) {}
   postTheme();
+
+  // —— 只读状态探测（工作台左栏状态标签用）：不介入消息流/审批/工具流程 ——
+  function postStatus(state) {
+    try {
+      parent.postMessage({ __wb: WB, source: "chat", type: "status", state: state, chatId: (function(){try{return curId||null;}catch(e){return null;}})() }, location.origin);
+    } catch (e) { /* ignore */ }
+  }
+  // 1) 运行中：旧页流式期间发送按钮带 .stop 类（index.html onSend finally 移除），纯 DOM 观察
+  try {
+    var sendBtn = document.getElementById("sendBtn");
+    if (sendBtn) {
+      var lastRunning = null;
+      new MutationObserver(function () {
+        var running = sendBtn.classList.contains("stop");
+        if (running !== lastRunning) { lastRunning = running; postStatus(running ? "running" : "idle"); }
+      }).observe(sendBtn, { attributes: true, attributeFilter: ["class"] });
+    }
+  } catch (e) {}
+  // 2) 异常失败：旧页 catch 分支渲染 ⚠ 红字段落（style 含 e5735f），观察其出现
+  try {
+    new MutationObserver(function (muts) {
+      muts.forEach(function (m) {
+        (m.addedNodes || []).forEach(function (n) {
+          if (n.nodeType !== 1) return;
+          var hit = (n.matches && n.matches('p[style*="e5735f"]'))
+            ? n
+            : (n.querySelector ? n.querySelector('p[style*="e5735f"]') : null);
+          if (hit) postStatus("error");
+        });
+      });
+    }).observe(document.body, { childList: true, subtree: true });
+  } catch (e) {}
+  // 3) 待审批：旧页审批交互 = 原生 confirm("…允许执行吗？")（index.html:1523）。
+  //    只包一层观察：先上报 pending_approval，再调用原 confirm，结果原样返回；
+  //    不拦截、不代替用户决策，审批弹窗与决策流程完全留在 iframe 内。
+  try {
+    var _origConfirm = window.confirm;
+    window.confirm = function (msg) {
+      var isApproval = typeof msg === "string" && msg.indexOf("允许执行吗") >= 0;
+      if (isApproval) postStatus("pending_approval");
+      var result = _origConfirm.apply(window, arguments);
+      if (isApproval) postStatus("running");
+      return result;
+    };
+  } catch (e) {}
+
+  // —— 会话深链：工作台以 /legacy/chat.html?sessionId=xxx 挂载 iframe 时，
+  //    加载后自动切到指定会话（curId 即 /api/chat 的 sessionId，见 index.html:3859） ——
+  (function () {
+    try {
+      var m = /[?&]sessionId=([^&]+)/.exec(location.search);
+      if (!m) return;
+      var sid = decodeURIComponent(m[1]);
+      if (!sid) return;
+      var opened = false;
+      var tries = 0;
+      var t = setInterval(function () {
+        try {
+          if (!opened && typeof chats !== "undefined" && typeof openChat === "function") {
+            var hit = (chats || []).some(function (c) { return c.id === sid; });
+            if (hit) { openChat(sid); opened = true; }
+          }
+        } catch (e) { opened = true; }
+        if (opened || ++tries > 20) clearInterval(t);
+      }, 250);
+    } catch (e) {}
+  })();
   try {
     new MutationObserver(postTheme).observe(document.body, {
       attributes: true,

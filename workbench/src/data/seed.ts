@@ -247,12 +247,17 @@ export function createInitialState(): Omit<
   | "setDockviewApi"
   | "setDockLayout"
   | "setLegacyStatus"
+  | "setSessionStatus"
   | "notify"
   | "clearToast"
   | "setHydrated"
 > {
   return {
     workspaces: seedWorkspaces,
+    // 问题3：分支跟随动作，初始占位（真实实现在 store/workbench.ts persist 内）
+    adoptBranchSession: () => {},
+    // 新对话：初始占位（真实实现在 store/workbench.ts 内）
+    beginNewChat: () => {},
     activeWorkspaceId: MAIN_WORKSPACE_ID,
     sessions: seedSessions,
     activeSessionId: seedSessions[0]?.id ?? null,
@@ -268,6 +273,7 @@ export function createInitialState(): Omit<
       agent: "unknown",
       api: "unknown",
     },
+    sessionStatus: {},
     toast: null,
     confirm: null,
     hydrated: false,

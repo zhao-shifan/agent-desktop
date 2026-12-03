@@ -85,6 +85,9 @@ function canDrop(parent: NodeApi<TreeNode> | null, dragNodes: NodeApi<TreeNode>[
 
 function TreeRow({ node, style, dragHandle }: NodeRendererProps<TreeNode>) {
   const data = node.data;
+  const sessionStatus = useWorkbench((state) =>
+    data.kind === "chat" && data.sessionId ? state.sessionStatus[data.sessionId] : undefined,
+  );
   const isGroup = data.kind === "folder" && Boolean(data.group);
   // 会话节点也有子节点（Agent 配置 + 文档），所以 chevron 要对 chat 生效
   const expandable =
@@ -112,6 +115,8 @@ function TreeRow({ node, style, dragHandle }: NodeRendererProps<TreeNode>) {
   const triggerNewSession = (event: React.MouseEvent) => {
     event.stopPropagation();
     useWorkbench.getState().setCenter({ ...useWorkbench.getState().center, mode: "chat" });
+    // 先清空工作台侧的会话选择，再让 iframe 新建——否则 follow effect 会把 iframe 拽回旧会话
+    useWorkbench.getState().beginNewChat();
     if (!isChatReady()) {
       useWorkbench.getState().notify("对话页还没就绪，请稍后再试", "error");
       return;
@@ -202,6 +207,22 @@ function TreeRow({ node, style, dragHandle }: NodeRendererProps<TreeNode>) {
 
       {data.kind === "file" && data.badge ? <span className="wb-tree-badge">{data.badge}</span> : null}
       {data.kind === "chat" && data.badge ? <span className="wb-tree-badge">{data.badge}</span> : null}
+      {/* 会话运行状态标签（前端内存态，来自 iframe 只读探测；刷新消失） */}
+      {data.kind === "chat" && sessionStatus === "pending_approval" ? (
+        <span className="wb-run-tag wb-run-tag--approval" title="有待审批的工具调用，请在对话区确认">
+          待审批
+        </span>
+      ) : null}
+      {data.kind === "chat" && sessionStatus === "running" ? (
+        <span className="wb-run-tag wb-run-tag--running" title="会话正在执行">
+          <span className="wb-run-dot wb-run-dot--pulse" /> 运行中
+        </span>
+      ) : null}
+      {data.kind === "chat" && sessionStatus === "error" ? (
+        <span className="wb-run-tag wb-run-tag--error" title="上一轮执行异常">
+          失败
+        </span>
+      ) : null}
       {isGroup || (data.kind === "folder" && data.chatId) ? (
         childCount > 0 ? (
           <span className="wb-tree-count">{childCount}</span>

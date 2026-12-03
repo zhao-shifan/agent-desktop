@@ -2,7 +2,7 @@
  * 工作台 ⇄ 旧聊天页 iframe 的薄桥。
  * 只传命令和会话摘要，不复制、不重写旧页的 sendMsg / SSE / 分支逻辑。
  */
-import type { SessionMeta } from "../types/workbench";
+import type { SessionMeta, SessionRunState } from "../types/workbench";
 
 type ChatMessage = {
   __wb: 1;
@@ -33,10 +33,24 @@ type ChatCommand =
 let frame: HTMLIFrameElement | null = null;
 let ready = false;
 let bridgeActiveId: string | null = null;
+let bridgeBusy = false;
 let subscriber: (() => void) | null = null;
 
 function notify(): void {
   subscriber?.();
+}
+
+/** iframe 是否正在流式回复/等审批（由 ChatHost 的状态事件更新）。
+ *  true 时 follow effect 禁止 openSession 拽会话，否则会把流式气泡所在的 DOM
+ *  重渲染掉——表现为"回复看不见、运行中卡住"。 */
+export function getBridgeBusy(): boolean {
+  return bridgeBusy;
+}
+
+export function setBridgeBusy(busy: boolean): void {
+  if (bridgeBusy === busy) return;
+  bridgeBusy = busy;
+  notify();
 }
 
 export function setChatFrame(element: HTMLIFrameElement | null): void {
@@ -44,6 +58,7 @@ export function setChatFrame(element: HTMLIFrameElement | null): void {
   if (!element) {
     ready = false;
     bridgeActiveId = null;
+    bridgeBusy = false;
   }
   notify();
 }
@@ -168,6 +183,45 @@ export function parseOpenFileMessage(data: unknown): { fileId: string } | null {
   if (message.__wb !== 1 || message.source !== "chat" || message.type !== "open-file") return null;
   if (typeof message.fileId !== "string" || !message.fileId) return null;
   return { fileId: message.fileId };
+}
+
+/** 旧页从某条消息开分支会话（问题3）：立即上报新分支 id，防工作台把 iframe 拽回父会话 */
+export function parseBranchSessionMessage(data: unknown): { id: string; parentId: string | null } | null {
+  if (!data || typeof data !== "object") return null;
+  const message = data as { __wb?: number; source?: string; type?: string; id?: unknown; parentId?: unknown };
+  if (message.__wb !== 1 || message.source !== "chat" || message.type !== "branchSession") return null;
+  if (typeof message.id !== "string" || !message.id) return null;
+  return {
+    id: message.id,
+    parentId: typeof message.parentId === "string" ? message.parentId : null,
+  };
+}
+
+/**
+ * iframe 只读状态事件（运行中 / 待审批 / 失败）。
+ * 桥只透传给左栏状态标签，不介入消息流、审批交互、工具调用。
+ */
+export function parseChatStatusMessage(data: unknown): {
+  chatId: string | null;
+  state: SessionRunState;
+} | null {
+  if (!data || typeof data !== "object") return null;
+  const message = data as {
+    __wb?: number;
+    source?: string;
+    type?: string;
+    chatId?: unknown;
+    state?: unknown;
+  };
+  if (message.__wb !== 1 || message.source !== "chat" || message.type !== "status") return null;
+  const state = message.state;
+  if (state !== "idle" && state !== "running" && state !== "pending_approval" && state !== "error") {
+    return null;
+  }
+  return {
+    chatId: typeof message.chatId === "string" ? message.chatId : null,
+    state,
+  };
 }
 
 export function subscribeChatBridge(listener: () => void): () => void {
