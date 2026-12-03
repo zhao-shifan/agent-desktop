@@ -506,8 +506,8 @@ body::before{
 .mn-menu-item .mm-label{font-weight:500;white-space:nowrap}
 .mn-menu-item .mm-desc{color:var(--faint);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-left:auto;max-width:45%}
 .mm-src{
-  font-size:10.5px;color:var(--faint);padding:6px 12px 8px;border-bottom:1px solid var(--line);
-  margin-bottom:4px;position:sticky;top:0;background:var(--panel);
+  font-size:12px;font-weight:600;color:#e2b857;padding:7px 12px 8px;border-bottom:1px solid var(--line);
+  margin-bottom:4px;position:sticky;top:0;background:var(--panel);letter-spacing:.02em;
 }
 .composer-bar{display:flex;align-items:center;padding:5px 12px 10px 12px;gap:10px;flex-wrap:nowrap}
 .bar-right{display:flex;align-items:center;gap:9px;margin-left:auto;flex:0 0 auto}
@@ -867,7 +867,10 @@ body:has(.sidebar.open) #sbScrim{display:block}
           <span class="composer-note" id="composerNote">支持文档 / 表格 / PDF / 代码</span>
           <div class="bar-right">
             <select id="skillSelect" class="model-select skill-select" onchange="setQuickSkill(this.value)" title="选择技能"></select>
-            <select id="quickModel" onchange="setQuickModel(this.value)" class="model-select" title="切换模型"></select>
+            <div style="position:relative">
+              <button id="quickModelBtn" class="model-select" onclick="toggleQuickModelMenu(event)" title="切换模型（按平台分组，只列用过的模型；更多模型去设置里选）">未接入</button>
+              <div id="quickModelMenu" class="mention-menu" onclick="event.stopPropagation()" style="display:none;position:absolute;bottom:calc(100% + 8px);right:0;left:auto;width:max-content;min-width:250px;max-width:340px;max-height:320px;overflow:auto;z-index:60"></div>
+            </div>
             <button class="btn-send" id="sendBtn" onclick="onSend()" title="发送">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
             </button>
@@ -939,7 +942,8 @@ body:has(.sidebar.open) #sbScrim{display:block}
       <label>🛠️ 工具权限</label>
       <div class="tip" style="margin-bottom:8px">开启后 AI 可以联网搜索、抓网页、读本地文件；命令执行默认关闭。聊天框的「🛠 工具」按钮可随时开关。</div>
       <input id="fWorkDir" placeholder="允许读写的目录（多个用 ; 分隔；留空=程序目录+用户目录）">
-      <input id="fSearchKey" placeholder="搜索 API Key（可选；留空用内置免 Key 搜索）" style="margin-top:8px">
+      <input id="fSearchKey" placeholder="Tavily API Key（选填，tavily.com 免费注册；留空走免费搜索）" style="margin-top:8px">
+      <div id="skBadge" style="font-size:12px;color:var(--faint);margin-top:4px"></div>
       <label style="display:flex;align-items:flex-start;gap:8px;margin-top:10px;font-size:12.5px;color:var(--dim);line-height:1.6">
         <input type="checkbox" id="fAllowCmd" style="width:16px;height:16px;margin-top:1px">
         <span>允许执行命令（会真实在这台电脑上运行 PowerShell 命令，仅在完全信任时开启）</span>
@@ -1188,10 +1192,10 @@ const PRESETS = [
    url:"https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys",
    steps:["打开上方官网链接并登录（手机号/微信，免费）","进入「API 密钥」页面 → 点「添加新的 API Key」","点「复制」按钮拿到 Key（形如 xxxx.xxxx）","粘贴到下方 Key 输入框 → 保存即可，glm-4-flash 完全免费"],
    note:"智谱开放平台，glm-4-flash 完全免费不限量"},
-  {name:"🆓 GLM-5.3-Flash（免费）", base:"https://open.bigmodel.cn/api/paas/v4", model:"glm-5.3-flash",
+  {name:"🆓 GLM-4.7-Flash（免费）", base:"https://open.bigmodel.cn/api/paas/v4", model:"glm-4.7-flash",
    url:"https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys",
-   steps:["同智谱开放平台，获取 Key 步骤与 GLM-4-Flash 相同","模型已自动填好 glm-5.3-flash，直接保存即可","该模型同时支持看图（多模态），免费额度 500 万 token/日"],
-   note:"智谱新一代免费模型，带深度思考与视觉理解"},
+   steps:["同智谱开放平台，获取 Key 步骤与 GLM-4-Flash 相同","模型已自动填好 glm-4.7-flash，直接保存即可","官方免费模型（200K 上下文，支持深度思考与工具调用），替代已下线推荐的原 5.3-Flash 档位"],
+   note:"智谱开放平台官方免费模型 glm-4.7-flash，Agentic/工具调用强化"},
   {name:"🎓 智谱 GLM 订阅（Coding / Start Plan）", base:"https://open.bigmodel.cn/api/coding/paas/v4", model:"glm-5.3",
    versions:[
      {name:"国内 Coding Plan", base:"https://open.bigmodel.cn/api/coding/paas/v4", model:"glm-5.3",
@@ -1514,6 +1518,7 @@ async function standaloneChatWithTools(msgs, el, toolLog){
       el.innerHTML = toolLineHtml(toolLog) + mdRender(full);
       scrollBottom();
       const res = await standaloneTool(nm, args);
+      if(nm==="web_search") searchFreeHintOnce();
       toolLog[toolLog.length - 1].status = "done";
       hist.push({role: "tool", tool_call_id: tc.id, content: String(res).slice(0, 12000)});
       el.innerHTML = toolLineHtml(toolLog) + mdRender(full);
@@ -1535,11 +1540,23 @@ function toolLineHtml(log){
   });
   return `<div class="tool-line">${esc(parts.join("　"))}</div>`;
 }
+function updateSkBadge(){
+  const b = $("skBadge");
+  if(!b) return;
+  const has = !!(cfg && cfg.searchKey);
+  b.textContent = has ? "⚡ 已配置 Tavily：搜索秒级返回" : "🐢 当前为免费搜索模式（较慢）。填入 Tavily Key 可提速到秒级";
+}
+let _freeHintShown = false;
+function searchFreeHintOnce(){
+  if(_freeHintShown || (cfg && cfg.searchKey)) return;
+  _freeHintShown = true;
+  setStatus("🐢 本次搜索走免费链路（较慢）。到设置里填 Tavily API Key，可提速到秒级～");
+}
 /* 工具相关的设置项：改完即存（不用点保存）。注意要在 $ 定义之后再绑定，这里只定义不执行。 */
 function bindToolSettings(){
   const wd = $("fWorkDir"), sk = $("fSearchKey"), ac = $("fAllowCmd");
   if(wd) wd.addEventListener("change", ()=>{ cfg = cfg || {}; cfg.workDir = wd.value.trim(); localStorage.setItem("aria.cfg", JSON.stringify(cfg)); });
-  if(sk) sk.addEventListener("change", ()=>{ cfg = cfg || {}; cfg.searchKey = sk.value.trim(); localStorage.setItem("aria.cfg", JSON.stringify(cfg)); });
+  if(sk) sk.addEventListener("change", ()=>{ cfg = cfg || {}; cfg.searchKey = sk.value.trim(); localStorage.setItem("aria.cfg", JSON.stringify(cfg)); updateSkBadge(); });
   if(ac) ac.addEventListener("change", ()=>{ cfg = cfg || {}; cfg.allowCommand = ac.checked; localStorage.setItem("aria.cfg", JSON.stringify(cfg)); });
   /* MCP 面板：打开设置时拉取配置与挂载状态 */
   const panel = $("mcpPanel");
@@ -1830,7 +1847,7 @@ function save(){
    逐字保留最近 (W−O)×0.16；较早范围用一次模型调用摘要为 <compacted-summary> 检查点并替换；
    溢出错误后压缩并重试一次；支持 /compact 手动压缩。 */
 const CTX_POLICY = { thresholdRatio:0.85, retainRatio:0.25, headroomTokens:65536, maxOverflowRetries:1 };
-const MODEL_CTX = [["glm-4-flash",128000],["glm-5.3-flash",128000],["glm-4",128000],["deepseek",128000],["qwen",131072],["moonshot",256000],["kimi",256000],["gpt-4o",128000],["doubao",128000]];
+const MODEL_CTX = [["glm-4-flash",128000],["glm-4.7-flash",200000],["glm-5.3-flash",128000],["glm-4",128000],["deepseek",128000],["qwen",131072],["moonshot",256000],["kimi",256000],["gpt-4o",128000],["doubao",128000]];
 function ctxWindow(){
   const m = String(cfg && cfg.model || "").toLowerCase();
   const hit = MODEL_CTX.find(([k])=>m.includes(k));
@@ -2083,12 +2100,13 @@ function setTheme(id){
   // 弹框保持打开（和壁纸库一致），可以继续换着看，用户手动关闭
 }
 function openSettings(){
-  if(cfg){
+  $("overlay").classList.add("show");   // 先弹窗：后面的预填即使抛错也不至于打不开
+  try{  if(cfg){
     $("fBase").value=cfg.baseUrl||""; $("fModel").value=cfg.model||"";
     $("fTemp").value=cfg.temperature??"0.7";
     $("fReason").value=cfg.reasoning||"auto";
     if($("fWorkDir")) $("fWorkDir").value = cfg.workDir || "";
-    if($("fSearchKey")) $("fSearchKey").value = cfg.searchKey || "";
+    if($("fSearchKey")) $("fSearchKey").value = cfg.searchKey || ""; updateSkBadge();
     if($("fAllowCmd")) $("fAllowCmd").checked = !!cfg.allowCommand;
   }
   renderPresets();
@@ -2108,6 +2126,7 @@ function openSettings(){
   } else if(matched === -2 && cfg && cfg.baseUrl){
     $("provTip").textContent = "自定义平台：地址/Key/模型按之前填的显示";
   }
+  sel.dispatchEvent(new Event("change"));   // 无条件同步自定义下拉按钮文字（直接赋值 sel.value 不触发 change）
   // Key 按供应商独立存取：切到哪家就显示哪家的 Key（keyStore 没有时回退到当前生效 Key）
   const base = $("fBase").value.trim().replace(/\/+$/,"");
   $("fKey").value = (cfg && ((cfg.keyStore && cfg.keyStore[base]) || (cfg.baseUrl === base && cfg.apiKey))) || "";
@@ -2117,6 +2136,7 @@ function openSettings(){
   const cached = cfg && cfg.modelsByBase && cfg.modelsByBase[base];
   setModelSuggestions(cached || []);
   $("overlay").classList.add("show");
+  }catch(e){ console.warn("[设置] 预填数据异常（弹窗已正常打开）:", e && (e.stack || e.message) || e); }
 }
 $("overlay").addEventListener("click", e=>{ /* 只能通过 ✕ 或保存关闭，避免误触 */ });
 /* 清空当前接口的 Key：只动当前这一个地址（Key + 该地址的模型缓存），别家一概不碰 */
@@ -2222,10 +2242,15 @@ function refreshCfg(){
   $("cfgText").textContent = ok ? `已接入 · ${cfg.model}` : "设置 API 接入";
   renderQuickModel();
 }
+// 火山方舟 Coding Plan 专属端点（/api/coding/v3）支持的模型：官方固定清单。
+// 该端点的 /models 接口只返回当前默认模型，不会带出全量列表，所以像智谱一样本地预置。
+// 来源：火山引擎开发者社区《TRAE 个人版接入火山 CodingPlan 实践指南》
+const ARK_CODING_MODELS = ["doubao-seed-2.1-pro","doubao-seed-2.0-code","doubao-seed-2.0-pro","doubao-seed-2.0-lite","doubao-seed-code","minimax-m2.5","glm-4.7","deepseek-v3.2","kimi-k2.5","ark-code-latest"];
+const IS_ARK_CODING = b => /ark\.cn-beijing\.volces\.com\/api\/coding\//.test(String(b||""));
 /* 快捷模型切换：模型+平台成对路由（参考 one-api/cc-switch 的 provider+model 路由），只切到已配置 Key 的平台 */
 const QUICK_MODELS = [
   {id:"glm-4-flash",     label:"GLM-4-Flash · 快速免费",   mark:"🆓", base:"https://open.bigmodel.cn/api/paas/v4"},
-  {id:"glm-5.3-flash",   label:"GLM-5.3-Flash · 深度思考", mark:"🧠", base:"https://open.bigmodel.cn/api/paas/v4"},
+  {id:"glm-4.7-flash",   label:"GLM-4.7-Flash · 免费·深度思考", mark:"🆓", base:"https://open.bigmodel.cn/api/paas/v4"},
   {id:"deepseek-chat",   label:"DeepSeek-V3",              mark:"💼", base:"https://api.deepseek.com/v1"},
   {id:"deepseek-reasoner",label:"DeepSeek-R1 深度思考",    mark:"🧠", base:"https://api.deepseek.com/v1"},
   {id:"qwen-plus",       label:"通义千问 Plus",            mark:"💼", base:"https://dashscope.aliyuncs.com/compatible-mode/v1"},
@@ -2234,14 +2259,18 @@ const QUICK_MODELS = [
   {id:"glm-4-plus",      label:"GLM-4-Plus 旗舰",          mark:"💰", base:"https://open.bigmodel.cn/api/paas/v4"},
 ];
 function renderQuickModel(){
-  const sel = $("quickModel"); if(!sel) return;
+  const btn = $("quickModelBtn"), menu = $("quickModelMenu");
+  if(!btn) return;
   const cur = cfg?.model || "";
   const curBase = String(cfg?.baseUrl||"").replace(/\/+$/,"");
   const keys = cfg?.keyStore || {};
+  // 按钮上始终显示当前模型
+  btn.textContent = cur ? "✓ " + cur : "未接入";
+  if(!menu) return;
   // 分组只来自已保存 Key 的地址；当前地址没 Key（被清空/未保存）就不显示，Ollama 本地除外
   const bases = [...new Set(Object.keys(keys).filter(Boolean)
     .concat(curBase && (keys[curBase] || cfg?.apiKey || curBase.includes("11434")) ? [curBase] : []))];
-  if(!bases.length){ sel.innerHTML = `<option value="">未接入模型</option>`; return; }
+  if(!bases.length){ menu.innerHTML = `<div class="mm-src">未接入模型：先去「接入设置」保存一家平台的 Key</div>`; return; }
   const host = b => { try{ return new URL(b).host; }catch(e){ return b; } };
   // 分组标题 = 平台品牌名。不能拿“第一个同地址的预设”的名字（那是模型名，会出现「GLM-4-Flash」当平台标题）
   const BRANDS = [
@@ -2286,26 +2315,49 @@ function renderQuickModel(){
     if(b === curBase && cur && !models.includes(cur)) models.unshift(cur);
     if(!models.length && preset) models = [preset.model];
     if(!models.length) continue;
-    html += `<optgroup label="${esc(groupLabel(b))}">`;
+    // 自定义分组菜单：分组标题自己画（原生 select 弹层在 Edge 上不显示 optgroup 标题）
+    html += `<div class="mm-src">▾ ${esc(groupLabel(b))}</div>`;
     for(const m of models){
       const isCur = (b === curBase && m === cur);
       // 特殊标注：智谱这两个免费款；Coding Plan 渠道打 🎓
       let tag = "";
       if(b.includes("/coding/")) tag = " ·🎓Coding";
       else if(m==="glm-4-flash") tag = " ·🆓免费";
-      else if(m==="glm-5.3-flash") tag = " ·🆓免费·深度思考";
-      html += `<option value="${esc(m)}" data-base="${esc(b)}" ${isCur?"selected":""}>${isCur?"✓ ":""}${esc(m)}${tag}</option>`;
+      else if(m==="glm-4.7-flash") tag = " ·🆓免费·深度思考";
+      html += `<div class="mn-menu-item" data-model="${esc(m)}" data-base="${esc(b)}" style="${isCur?"color:var(--accent,#e2b857);":""}">${isCur?"✓ ":""}${esc(m)}${tag}</div>`;
     }
-    html += `</optgroup>`;
   }
-  sel.innerHTML = html || `<option value="">未接入模型</option>`;
+  menu.innerHTML = html || `<div class="mm-src">未接入模型</div>`;
 }
-function setQuickModel(m){
+/* 自定义分组菜单的开合与选择（事件委托，重新渲染不丢监听） */
+function toggleQuickModelMenu(e){
+  e.stopPropagation();
+  const menu = $("quickModelMenu"); if(!menu) return;
+  const show = menu.style.display === "none";
+  if(show) renderQuickModel();
+  menu.style.display = show ? "block" : "none";
+}
+function hideQuickModelMenu(){
+  const menu = $("quickModelMenu");
+  if(menu) menu.style.display = "none";
+}
+(function(){
+  const menu = $("quickModelMenu");
+  if(!menu) return;
+  menu.addEventListener("click", e=>{
+    const it = e.target.closest(".mn-menu-item");
+    if(!it) return;
+    hideQuickModelMenu();
+    setQuickModel(it.dataset.model, it.dataset.base);
+  });
+  document.addEventListener("click", e=>{
+    if(!menu.contains(e.target) && e.target !== $("quickModelBtn")) hideQuickModelMenu();
+  });
+})();
+function setQuickModel(m, base){
   if(!cfg) cfg = {};
-  const sel = $("quickModel");
-  const opt = sel.selectedOptions[0];
-  const base = opt ? String(opt.dataset.base||"").replace(/\/+$/,"") : "";
   const curBase = String(cfg.baseUrl||"").replace(/\/+$/,"");
+  base = String(base||"").replace(/\/+$/,"");
   if(base && base !== curBase){
     // 切到别的账号组：baseUrl+Key 成对切换（该组必然已配置过 Key 才会出现在列表）
     const key = cfg.keyStore && cfg.keyStore[base];
@@ -2337,6 +2389,8 @@ async function fetchModels(silent){
     const r = await fetch(url, opts);
     const d = await r.json();
     if(d.error){
+      // 火山 Coding Plan：即使列表接口报错，也兜底展示官方预置清单
+      if(IS_ARK_CODING(base)) setModelSuggestions([]);
       if(!silent){
         if(String(d.error).includes("404") || r.status===404)
           setStatus("该平台不提供模型列表接口（如智谱），直接手动输入模型名即可", true);
@@ -2345,16 +2399,22 @@ async function fetchModels(silent){
       return;
     }
     const models = STANDALONE ? (d.data||[]).map(m=>m.id).filter(Boolean) : d.models;
-    setModelSuggestions(models);
-    if(models.length && !$("fModel").value) $("fModel").value = models[0];
+    // 火山 Coding Plan：端点 /models 只返回当前默认模型，合并官方支持的整套模型再展示/缓存
+    const merged = [...models];
+    if(IS_ARK_CODING(base)) ARK_CODING_MODELS.forEach(m=>{ if(!merged.includes(m)) merged.push(m); });
+    setModelSuggestions(merged);
+    if(merged.length && !$("fModel").value) $("fModel").value = merged[0];
     // 记住该供应商的模型列表（下次切回来直接带出）
     if(cfg){
       cfg.modelsByBase = cfg.modelsByBase || {};
-      cfg.modelsByBase[base] = models;
+      cfg.modelsByBase[base] = merged;
       localStorage.setItem("aria.cfg", JSON.stringify(cfg));
     }
-    if(!silent) setStatus(`获取到 ${models.length} 个模型`);
-    else $("fModel").placeholder = `模型（如 ${models[0]}）`;
+    if(!silent){
+      renderModelMenu();   // 拉取完直接展开候选菜单，10 个模型立刻可见
+      setStatus(IS_ARK_CODING(base) ? `获取到 ${models.length} 个模型，已合并官方支持的 ${merged.length} 个模型` : `获取到 ${merged.length} 个模型`);
+    }
+    else $("fModel").placeholder = `模型（如 ${merged[0]}）`;
   }catch(e){ if(!silent) setStatus("获取失败："+e.message, true); }
 }
 
@@ -3305,8 +3365,8 @@ function onSend(){
 "| `/think` | 开/关 深度思考 |\n" +
 "| `/model 模型名` | 切换模型，如 `/model glm-4-flash` |\n" +
 "| `/settings` | 打开设置（API/权限/工作目录） |\n" +
-"| `/notes` | 查看已保存的长期记忆笔记 |\n" +
-""也可以输入 `@` 唤起技能菜单。普通问题直接问即可。");
+"| `/notes` | 查看已保存的长期记忆笔记 |\n\n" +
+"也可以输入 `@` 唤起技能菜单。普通问题直接问即可。");
     }
     if(cmd === "new"){ newChat(); $("input").value=""; setStatus("已开启新对话 ✅"); return; }
     if(cmd === "tools"){
@@ -3324,7 +3384,7 @@ function onSend(){
         return appendMsg("assistant",
 "**常用免费模型**（直接 `/model 模型名` 切换）\n\n" +
 "- `glm-4-flash` —— 免费，日常首选（当前推荐）\n" +
-"- `glm-5.3-flash` —— 免费，带深度思考\n" +
+"- `glm-4.7-flash` —— 免费，带深度思考，200K 上下文\n" +
 "- `glm-4v-flash` —— 免费，看图（多模态）\n" +
 "- `deepseek-chat` —— 深度思考下性价比高\n" +
 "- `deepseek-reasoner` —— DeepSeek-R1 深度推理\n\n" +
@@ -3582,6 +3642,7 @@ async function sendStream(){
                   }else if(t.status === "done"){
                     const item = toolLog.find(x=>x.name===t.name && x.status==="running");
                     if(item){ item.status = "done"; item.preview = t.preview || ""; }
+                    if(t.name==="web_search") searchFreeHintOnce();
                     setStatus("✨ 小凡搞定啦，正在整理答案…");
                     el.innerHTML = toolLineHtml(toolLog) + mdRender(full);
                     scrollBottom();
@@ -3690,12 +3751,14 @@ async function sendStream(){
 
 /* 模型建议：自定义暗色下拉（替代丑陋的原生 datalist） */
 let modelSuggestions = [];
-const FREE_MODELS = ["glm-4-flash", "glm-5.3-flash"];   // 已知免费款，候选里优先展示
+const FREE_MODELS = ["glm-4-flash", "glm-4.7-flash"];   // 已知免费款，候选里优先展示
 function setModelSuggestions(list){
   const cur = (cfg && cfg.model) || "";
   const raw = (list||[]).filter(Boolean);
-  // 只展示免费款 + 当前正在用的模型，付费/未知款不进候选
-  const shown = raw.filter(m=>FREE_MODELS.includes(m) || m===cur);
+  // 火山 Coding Plan：接口拉不全，合并本地预置的官方模型清单
+  if(IS_ARK_CODING($("fBase").value)) ARK_CODING_MODELS.forEach(m=>{ if(!raw.includes(m)) raw.push(m); });
+  // 只展示免费款 + Coding Plan 预置款 + 当前正在用的模型，付费/未知款不进候选
+  const shown = raw.filter(m=>FREE_MODELS.includes(m) || ARK_CODING_MODELS.includes(m) || m===cur);
   if(cur && !shown.includes(cur)) shown.unshift(cur);
   modelSuggestions = shown;
   const menu = $("modelMenu");

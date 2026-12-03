@@ -1,11 +1,11 @@
-﻿/* 小凡智能体 Service Worker
+/* 小凡智能体 Service Worker
    目标：离线也能打开界面（对话本身仍需要网络 + API Key），并让「添加到主屏幕」成为真正的 App。
    策略：
    - 界面外壳（html/js/css/图标）precache，之后 stale-while-revalidate
    - /api/* 一律走网络，不缓存（对话、文件解析不能拿旧结果）
    - 壁纸大图 cache-first + 后台更新
 */
-const VERSION = "xfan-v10";   // v10: 人设保留+输出纪律让位、思维导图走Mermaid、搜索提速缓存
+const VERSION = "xfan-v11";   // v11: 模型接入更新（火山 Coding Plan 官方模型清单 + 分组快捷切换），强制刷新预缓存
 const SHELL_CACHE = VERSION + "-shell";
 const IMG_CACHE = VERSION + "-img";
 const SHELL = [

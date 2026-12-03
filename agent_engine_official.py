@@ -178,11 +178,12 @@ def _make_middlewares(cfg, sse):
                         print(f"[预搜索] 改写后关键词：{q}", flush=True)
                         pres = tools_layer.web_search(q, key=perm.get("searchKey") or "")
                         add.append(SystemMessage(content=
-                            "以下是系统自动预取的搜索结果（编号 1/2/3…）。回答规则：\n"
+                            "以下是系统自动预取的搜索结果（JSON 数组，每项含 title/url/snippet，按数组顺序编号 1/2/3…）。回答规则：\n"
                             "1) 必须基于这些内容回答，不许使用搜索结果之外的\"记忆\"；\n"
-                            "2) 引用到某条结果时，在句子后面标注编号，如 [1]、[2]；\n"
+                            "2) 引用到某条结果时，在句子后面标注编号，如 [1]、[2]，并附该条 url；\n"
                             "3) 回答最后单独一行列出用到的来源：[1] 标题 - 链接；\n"
-                            "4) 不要重复调用 web_search。\n搜索结果：\n" + str(pres)[:4000]))
+                            "4) 数组为空代表搜索失败，如实告知用户联网搜索暂时不可用；\n"
+                            "5) 不要重复调用 web_search。\n搜索结果：\n" + str(pres)[:4000]))
                     except Exception as e:
                         print(f"[预搜索] 失败，跳过：{e}", flush=True)
             return {"messages": add} if add else None

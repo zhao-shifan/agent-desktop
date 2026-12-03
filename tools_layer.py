@@ -42,7 +42,7 @@ _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
 
-def _http(url, data=None, headers=None, timeout=25):
+def _http(url, data=None, headers=None, timeout=25, retries=3):
     hdrs = {"User-Agent": _UA,
             "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
@@ -50,7 +50,7 @@ def _http(url, data=None, headers=None, timeout=25):
     req = urllib.request.Request(url, data=data, headers=hdrs)
     kw = {"context": _SSL_CTX} if _SSL_CTX is not None else {}
     last_err = None
-    for attempt in range(3):   # 网络瞬断/代理抖动重试（SSL EOF 等立即失败的错误）
+    for attempt in range(max(1, retries)):   # 网络瞬断/代理抖动重试（SSL EOF 等立即失败的错误）
         try:
             with urllib.request.urlopen(req, timeout=timeout, **kw) as r:
                 # 限制单次最多读 5MB，防止恶意页面超大响应占内存
@@ -163,110 +163,188 @@ def _norm_url(u):
 def _multi_engine_search(query, count):
     q = urllib.parse.quote(query)
     results, seen = [], set()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(_SEARCH_SOURCES)) as ex:
-        futures = {ex.submit(_http, url % q, None, None, 8): (name, parser)
-                   for name, url, parser in _SEARCH_SOURCES}
-        # 用 wait 而不是 as_completed：超时只放弃未完成的源，已完成的结果照常收集
-        # 单源 8s / 整体 10s：搜索只是参考信息，不值得让用户等 20 秒（快优先）
-        done, _ = concurrent.futures.wait(futures, timeout=10)
-        for fut in done:
-            name, parser = futures[fut]
-            try:
-                items = parser(fut.result(), count)
-            except Exception:
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(_SEARCH_SOURCES))
+    futures = {ex.submit(_http, url % q, None, None, 8, 1): (name, parser)
+               for name, url, parser in _SEARCH_SOURCES}
+    # 用 wait 而不是 as_completed：超时只放弃未完成的源，已完成的结果照常收集
+    # 单源 8s 不重试 / 整体 10s：搜索只是参考信息，不值得让用户等 20 秒（快优先）
+    done, _ = concurrent.futures.wait(futures, timeout=10)
+    # 关键：不能让 with 块的 shutdown(wait=True) 等未完成的反爬引擎跑完
+    # （之前实测因此卡到 25.9s，10s 上限形同虚设）
+    try:
+        ex.shutdown(wait=False, cancel_futures=True)
+    except TypeError:      # Python < 3.9 无 cancel_futures
+        ex.shutdown(wait=False)
+    for fut in done:
+        name, parser = futures[fut]
+        try:
+            items = parser(fut.result(), count)
+        except Exception:
+            continue
+        for it in items:
+            key = _norm_url(it["url"])
+            if not key or key in seen:
                 continue
-            for it in items:
-                key = _norm_url(it["url"])
-                if not key or key in seen:
-                    continue
-                seen.add(key)
-                it["source"] = name
-                results.append(it)
-                if len(results) >= count * 2:
-                    break
+            seen.add(key)
+            it["source"] = name
+            results.append(it)
+            if len(results) >= count * 2:
+                break
     return results
 
 
-def web_search(query, count=5, key=""):
-    """联网搜索：有 Key 走 Tavily，否则多引擎聚合（bing/360/ddg/baidu）后去重。
-    同关键词 10 分钟内直接复用上次结果（缓存），避免重复提问再等一轮搜索。"""
-    count = max(1, min(int(count or 5), 10))
+def _ddgs_search(query, count):
+    """DuckDuckGo ddgs 库（免费无 Key 兜底，第二优先级）。
+    实测国内直连 html.duckduckgo.com 常超时，故 timeout 压到 6s 快速失败，
+    让链路尽快落到内置爬虫，不拖慢整体。"""
+    from ddgs import DDGS
+    with DDGS(timeout=6) as d:
+        raw = list(d.text(query, region="cn-zh", max_results=count,
+                          backend="duckduckgo"))
+    out = []
+    for r in raw:
+        url = r.get("href") or r.get("url") or ""
+        if not url.startswith("http"):
+            continue
+        out.append({"title": (r.get("title") or "").strip(), "url": url,
+                    "snippet": (r.get("body") or "").strip()[:400]})
+    return out
+
+
+def _format_search_items(items):
+    """统一结果格式：[{title,url,snippet}]，按说明书的返回契约。"""
+    return [{"title": (it.get("title") or "").strip(),
+             "url": it.get("url") or "",
+             "snippet": (it.get("snippet") or "").strip()[:400]}
+            for it in items if it.get("url", "").startswith("http")]
+
+
+def web_search(query, max_results=5, key="", count=None):
+    """联网搜索，降级链：Tavily（有Key）→ DuckDuckGo ddgs（免费）→ 内置多引擎爬虫。
+    返回 JSON 数组字符串，每项含 title/url/snippet；全部失败返回 "[]"。
+    count 为旧参数名，向后兼容；同关键词 10 分钟内复用缓存。"""
+    n = max_results if count is None else count
+    n = max(1, min(int(n or 5), 10))
     if not (query or "").strip():
-        return "搜索关键词为空"
+        return "[]"
     q = query.strip()
 
     # ---- 查询缓存（10 分钟）：memcached/redis 的极简本地版，进程内字典即可 ----
     global _SEARCH_CACHE
     try:
         c_q, c_t, c_out = _SEARCH_CACHE
-        if c_q == (q, count) and time.time() - c_t < 600 and c_out:
+        if c_q == (q, n) and time.time() - c_t < 600 and c_out:
             return c_out
     except NameError:
         pass
 
+    # ---- 第一优先：Tavily API（用户自行填写 Key）----
     if key:
         try:
-            body = json.dumps({"api_key": key, "query": q, "max_results": count,
+            body = json.dumps({"api_key": key, "query": q, "max_results": n,
                                "include_answer": True}).encode()
             data = json.loads(_http("https://api.tavily.com/search", data=body,
                                     headers={"Content-Type": "application/json"}))
-            out = []
-            if data.get("answer"):
-                out.append("概要：" + str(data["answer"])[:600])
-            for i, r in enumerate(data.get("results", [])[:count], 1):
-                out.append("%d. %s\n   %s\n   %s" % (
-                    i, r.get("title", ""), r.get("url", ""), str(r.get("content", ""))[:300]))
-            if out:
-                return "\n".join(out)
+            items = [{"title": r.get("title", ""), "url": r.get("url", ""),
+                      "snippet": str(r.get("content", ""))[:400]}
+                     for r in data.get("results", [])[:n]]
+            items = _format_search_items(items)
+            if items:
+                out = json.dumps(items, ensure_ascii=False)
+                _SEARCH_CACHE = ((q, n), time.time(), out)
+                return out
         except Exception:
             pass
 
+    # ---- 第二优先：DuckDuckGo ddgs（免费无 Key）----
     try:
-        items = _multi_engine_search(q, count)
-    except Exception as e:
-        return "（搜索失败：%s）" % e
+        items = _format_search_items(_ddgs_search(q, n))
+        if items:
+            out = json.dumps(items, ensure_ascii=False)
+            _SEARCH_CACHE = ((q, n), time.time(), out)
+            return out
+    except Exception:
+        pass  # ddgs 被限流/超时 → 落到内置爬虫
+
+    # ---- 终极兜底：内置多引擎爬虫（bing/360/ddg html/百度，≤10s）----
+    try:
+        items = _multi_engine_search(q, n)
+    except Exception:
+        items = []
+    items = _format_search_items(items)[:n]
     if not items:
-        return "（没搜到结果，换个关键词再试）"
-
-    lines = []
-    for i, it in enumerate(items[:count], 1):
-        block = "%d. %s\n   %s" % (i, it["title"], it["url"])
-        if it.get("snippet"):
-            # 400 字：片段太短模型只能靠猜，容易答非所问；太长又爆上下文，400 是平衡点
-            block += "\n   " + it["snippet"][:400]
-        block += "\n   — 来源：%s" % it.get("source", "")
-        lines.append(block)
-
-    out = "\n".join(lines)
+        return "[]"   # 说明书契约：全部检索链路失败 → 空数组
+    out = json.dumps(items, ensure_ascii=False)
     try:
-        _SEARCH_CACHE = ((q, count), time.time(), out)
+        _SEARCH_CACHE = ((q, n), time.time(), out)
     except NameError:
         pass
     return out
 
 
+def _ip_loc():
+    """出口 IP 定位公共实现（2026-11-30 实测修复）。
+
+    背景：ip-api.com / ipapi.co 在国内网络基本不可达——trace 记录
+    2026-11-30 17:17 get_location 耗时 70.3s；本机实测 ip-api.com
+    8~22s 超时失败、ipapi.co 403。myip.ipip.net 实测 0.6s 可用，
+    提为首选（纯文本，需解析），失败再回落国外接口。
+    另加进程内缓存：出口 IP 短时间内不变，一次会话只查一次。"""
+    if getattr(_ip_loc, "cache", None):
+        return _ip_loc.cache
+    city = region = country = isp = None
+    # 1) myip.ipip.net（国内首选，实测 0.6s）：
+    #    文本形如「当前 IP：x.x.x.x  来自于：中国 北京 北京  联通」
+    try:
+        txt = _http("https://myip.ipip.net", timeout=5)
+        m = re.search(r"来自于：\s*(\S+)\s+(\S+)\s+(\S+)\s+(\S+)", txt)
+        if m:
+            country, region, city, isp = m.group(1), m.group(2), m.group(3), m.group(4)
+    except Exception:
+        pass
+    # 2) ip-api.com（国外兜底，国内常超时，timeout 收窄防再卡 70s）
+    if not city:
+        try:
+            d = json.loads(_http("http://ip-api.com/json/?lang=zh-CN", timeout=5))
+            city, region, country, isp = d.get("city"), d.get("regionName"), d.get("country"), d.get("isp")
+            if city:
+                _ip_loc.geo = (d.get("lat"), d.get("lon"))
+        except Exception:
+            pass
+    # 3) ipapi.co（第二兜底）
+    if not city:
+        try:
+            d = json.loads(_http("https://ipapi.co/json/", timeout=5))
+            city, region, country, isp = d.get("city"), d.get("region"), d.get("country_name"), d.get("org")
+            if city:
+                _ip_loc.geo = (d.get("latitude"), d.get("longitude"))
+        except Exception:
+            pass
+    if not city:
+        return None
+    lat, lon = getattr(_ip_loc, "geo", (None, None))
+    # ipip.net 不带经纬度：用城市名走 Open-Meteo 地理编码补齐
+    if lat is None:
+        try:
+            g = _geocode(city)
+            if g:
+                lat, lon = g[1], g[2]
+        except Exception:
+            pass
+    _ip_loc.cache = (city, region, country, lat, lon, isp)
+    return _ip_loc.cache
+
+
 def get_location():
     """按出口 IP 粗略定位（免 Key）。返回城市/省份/国家与经纬度。"""
-    for url, parser in [
-        ("http://ip-api.com/json/?lang=zh-CN",
-         lambda d: (d.get("city"), d.get("regionName"), d.get("country"),
-                    d.get("lat"), d.get("lon"), d.get("isp"))),
-        ("https://ipapi.co/json/",
-         lambda d: (d.get("city"), d.get("region"), d.get("country_name"),
-                    d.get("latitude"), d.get("longitude"), d.get("org"))),
-    ]:
-        try:
-            data = json.loads(_http(url))
-            city, region, country, lat, lon, isp = parser(data)
-            if not city:
-                continue
-            return ("IP 定位结果（精度到城市，VPN 会偏）：\n"
-                    "城市：%s\n省份：%s\n国家：%s\n经纬度：%s, %s\n网络：%s\n"
-                    "（如需精确位置，请在手机/浏览器里授权定位）"
-                    % (city, region or "-", country or "-", lat, lon, isp or "-"))
-        except Exception:
-            continue
-    return "IP 定位失败（网络不通或接口限流），可以让用户直接告诉你城市"
+    loc = _ip_loc()
+    if not loc:
+        return "IP 定位失败（网络不通或接口限流），可以让用户直接告诉你城市"
+    city, region, country, lat, lon, isp = loc
+    return ("IP 定位结果（精度到城市，VPN 会偏）：\n"
+            "城市：%s\n省份：%s\n国家：%s\n经纬度：%s, %s\n网络：%s\n"
+            "（如需精确位置，请在手机/浏览器里授权定位）"
+            % (city, region or "-", country or "-", lat, lon, isp or "-"))
 
 
 # Open-Meteo 地理编码只按原名（多为英文/本地名）匹配，中文译名搜不到甚至错配
@@ -344,11 +422,19 @@ _WEATHER_CODES = {
 }
 
 
-def get_weather(city="", days=3):
-    """天气：Open-Meteo（免 Key）。city 为空则先 IP 定位。"""
+def get_weather(city="", days=3, lat=None, lon=None):
+    """天气：Open-Meteo（免 Key）。优先级：GPS 经纬度 > city > IP 定位。"""
     days = max(1, min(int(days or 3), 7))
-    place, lat, lon = None, None, None
-    if city:
+    place, flat, flon = None, None, None
+    try:
+        if lat is not None and lon is not None and str(lat).strip() and str(lon).strip():
+            flat, flon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        flat = flon = None
+    if flat is not None and -90 <= flat <= 90 and -180 <= flon <= 180:
+        place = "GPS 定位（%.4f, %.4f）" % (flat, flon)
+        lat, lon = flat, flon
+    elif city:
         g = _geocode(city)
         if not g:
             return ("找不到城市：%s（地理编码接口没有命中该地名，可能写法太特殊）。"
@@ -358,9 +444,13 @@ def get_weather(city="", days=3):
         place = "%s（%s）" % (place, country or "")
     else:
         try:
-            ip = json.loads(_http("http://ip-api.com/json/?lang=zh-CN"))
-            lat, lon = ip.get("lat"), ip.get("lon")
-            place = "%s（IP 定位）" % (ip.get("city") or "当前位置")
+            ip = _ip_loc()   # 2026-11-30 修复：改走 _ip_loc（ipip.net 首选 + 缓存）
+            if not ip:
+                return "没给城市，IP 定位也失败了，让用户直接说个城市名"
+            lat, lon = ip[3], ip[4]
+            if lat is None:
+                return "没给城市，IP 定位拿到了城市但没拿到经纬度，请让用户直接说个城市名"
+            place = "%s（IP 定位）" % (ip[0] or "当前位置")
         except Exception:
             return "没给城市，IP 定位也失败了，让用户直接说个城市名"
 
@@ -599,22 +689,60 @@ def search_notes(query):
     return "\n".join(out)
 
 
-def _memory_path():
-    return os.path.join(APP_ROOT, "agent_data", "memory.json")
+# ----------------------------------------------------------------------
+# 记忆按 user_id 隔离（第九阶段整改，XIAOFAN_MEMORY_USER_ISOLATE，默认 1）
+# 【此处为适配层，上游无标准】目录布局 agent_data/memory/<uid>/memory.json
+# 为本项目约定；user_id 清洗规则（仅 [A-Za-z0-9_-]{1,64}，非法一律回落
+# "default"）用于防路径穿越。default 用户沿用存量 agent_data/memory.json
+# 原文件——历史数据零迁移（向后兼容约束）。
+# 开关=0 时无条件走原全局单文件路径（一键回滚）。
+# ----------------------------------------------------------------------
+_MEMORY_USER = threading.local()    # 每请求线程上下文（ThreadingHTTPServer 每请求一线程）
+
+
+def set_memory_user(user_id):
+    """设置当前请求线程的记忆用户（prepare 节点入口调用一次）。"""
+    _MEMORY_USER.id = _sanitize_memory_user(user_id)
+
+
+def _sanitize_memory_user(user_id):
+    """user_id 文件名清洗：仅字母/数字/下划线/连字符，1-64 位；
+    含 ../、/、\\ 等任何非法字符或超长 → 一律回落 default（安全约束）。"""
+    uid = str(user_id or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", uid):
+        return uid
+    return "default"
+
+
+def _memory_path(user_id=None):
+    """记忆文件路径：user_id 显式参数优先，其次线程上下文，最后 default。
+    - 隔离关闭（XIAOFAN_MEMORY_USER_ISOLATE=0）→ 原全局单文件（原行为）；
+    - default → 存量 agent_data/memory.json（兼容历史会话）；
+    - 其他合法 user_id → agent_data/memory/<uid>/memory.json。"""
+    if os.environ.get("XIAOFAN_MEMORY_USER_ISOLATE", "1") != "1":
+        return os.path.join(APP_ROOT, "agent_data", "memory.json")
+    uid = _sanitize_memory_user(
+        user_id if user_id is not None
+        else getattr(_MEMORY_USER, "id", None))
+    if uid == "default":
+        return os.path.join(APP_ROOT, "agent_data", "memory.json")
+    return os.path.join(APP_ROOT, "agent_data", "memory", uid, "memory.json")
 
 
 _MEMORY_LOCK = threading.Lock()
 
 
-def save_memory_facts(facts):
+def save_memory_facts(facts, user_id=None):
     """mem0 同用途：把自动抽取的用户事实合并进记忆库（去重，命中旧条目则刷新时间）。
-    与 save_note（用户手动记）分开存，互不污染。"""
+    与 save_note（用户手动记）分开存，互不污染。
+    user_id：可选，隔离模式下落到对应目录（None=线程上下文/default）。"""
     import datetime as _dt
     now = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     added, updated = 0, 0
+    mem_path = _memory_path(user_id)
     with _MEMORY_LOCK:
         try:
-            with open(_memory_path(), "rb") as f:
+            with open(mem_path, "rb") as f:
                 mem = json.loads(f.read().decode("utf-8"))
         except Exception:
             mem = []
@@ -635,17 +763,19 @@ def save_memory_facts(facts):
             else:
                 mem.insert(0, {"fact": fact, "time": now, "hits": 0})
                 added += 1
-        os.makedirs(os.path.dirname(_memory_path()), exist_ok=True)
-        with open(_memory_path(), "w", encoding="utf-8") as f:
+        os.makedirs(os.path.dirname(mem_path), exist_ok=True)
+        with open(mem_path, "w", encoding="utf-8") as f:
             json.dump(mem[:300], f, ensure_ascii=False, indent=1)   # 上限 300 条
     return "记忆库：新增 %d 条，刷新 %d 条（共 %d 条）" % (added, updated, min(len(mem), 300))
 
 
-def retrieve_memory(query, top=3):
-    """按当前提问检索相关记忆事实，返回字符串列表（供 server 注入 system）。"""
+def retrieve_memory(query, top=3, user_id=None):
+    """按当前提问检索相关记忆事实，返回字符串列表（供 server 注入 system）。
+    user_id：可选，隔离模式下读对应目录（None=线程上下文/default）。"""
     q = str(query or "").strip()
+    mem_path = _memory_path(user_id)
     try:
-        with open(_memory_path(), "rb") as f:
+        with open(mem_path, "rb") as f:
             mem = json.loads(f.read().decode("utf-8"))
     except Exception:
         return []
@@ -679,7 +809,7 @@ def retrieve_memory(query, top=3):
             if m in picked:
                 m["hits"] = m.get("hits", 0) + 1
         try:
-            with open(_memory_path(), "w", encoding="utf-8") as f:
+            with open(mem_path, "w", encoding="utf-8") as f:
                 json.dump(mem, f, ensure_ascii=False, indent=1)
         except Exception:
             pass
@@ -718,7 +848,19 @@ def fetch_url(url):
         return "链接不合法"
     if _is_private_host(host):
         return "被拒绝：不允许访问内网/本机地址（安全限制）"
-    raw = _http(url)
+    try:
+        raw = _http(url)
+    except urllib.error.HTTPError as e:
+        # 反爬/失效页：把 HTTP 状态码翻译成模型能理解并如实转述的话术，不让裸异常往上抛
+        reason = {403: "该网站拒绝脚本访问（403，通常是反爬限制）",
+                  404: "页面不存在（404，链接可能已失效）",
+                  410: "页面已被删除（410）",
+                  429: "请求过于频繁（429，稍后再试）"}.get(e.code, "HTTP %d 错误" % e.code)
+        return "（抓取失败：%s。请把真实情况告诉用户，可以换该站的其他页面或改用搜索摘要。）" % reason
+    except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError) as e:
+        # 网络/DNS/超时：同样转人话。e.reason 或 e 本身携带具体原因（超时/DNS解析失败等）
+        reason = getattr(e, "reason", None) or e
+        return "（抓取失败：无法连接到该网站——%s。可能是网络不通或站点已下线，请如实告诉用户。）" % reason
     text = ""
     # 首选 trafilatura：社区标准的正文抽取库，去导航/广告/页脚效果远好于正则
     try:
@@ -1057,10 +1199,10 @@ def run_command(command, work_dir=""):
 TOOL_DEFS = [
     {"type": "function", "function": {
         "name": "web_search",
-        "description": "联网搜索最新信息，返回标题、链接和摘要。涉及实时新闻、版本号、价格等需要查证的内容时使用。",
+        "description": "全网文本搜索工具，用于获取实时外部资料、查证事实。自动降级顺序：Tavily（用户填Key）> DuckDuckGo ddgs > 内置实验爬虫。全部失败返回空数组 []，每条包含 title、url、snippet。",
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "搜索关键词"},
-            "count": {"type": "integer", "description": "结果条数 1-10，默认 5"}},
+            "max_results": {"type": "integer", "description": "返回结果条数，默认 5"}},
             "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "fetch_url",
@@ -1175,9 +1317,11 @@ TOOL_DEFS = [
             "required": ["args"]}}},
     {"type": "function", "function": {
         "name": "get_weather",
-        "description": "查询当前天气和未来几天预报（Open-Meteo，免 Key）。",
+        "description": "查询当前天气和未来几天预报（Open-Meteo，免 Key）。定位优先级：lat/lon（GPS，最准）> city > IP 自动定位。",
         "parameters": {"type": "object", "properties": {
-            "city": {"type": "string", "description": "城市名，如 上海；留空则按 IP 定位"},
+            "city": {"type": "string", "description": "城市名，如 上海/北京昌平；留空则按 IP 定位"},
+            "lat": {"type": "number", "description": "纬度。若上下文提供了用户 GPS 定位，优先传 lat/lon，不要猜城市"},
+            "lon": {"type": "number", "description": "经度。与 lat 搭配使用"},
             "days": {"type": "integer", "description": "预报天数 1-7，默认 3"}}}}},
 ]
 
@@ -1201,8 +1345,10 @@ def run_tool(call, perm=None):
         return lark_cli(args.get("args", ""), perm)
     try:
         if name == "web_search":
-            return web_search(args.get("query", ""), args.get("count", 5),
-                              perm.get("searchKey") or "")
+            return web_search(args.get("query", ""),
+                              args.get("max_results", 5),
+                              perm.get("searchKey") or "",
+                              count=args.get("count"))
         if name == "fetch_url":
             return fetch_url(args.get("url", ""))
         if name == "read_file":
@@ -1246,7 +1392,8 @@ def run_tool(call, perm=None):
         if name == "get_location":
             return get_location()
         if name == "get_weather":
-            return get_weather(args.get("city", ""), args.get("days", 3))
+            return get_weather(args.get("city", ""), args.get("days", 3),
+                               lat=args.get("lat"), lon=args.get("lon"))
         return "未知工具：%s" % name
     except PermissionError as e:
         return "被拒绝：%s" % e
@@ -1565,8 +1712,12 @@ def mcp_init():
             continue
         _MCP_STATUS[sname] = "starting"   # 首次运行 npx/uvx 会下载包，可能要等几十秒
         try:
+            # Windows 上 npx/uvx 实际是 npx.cmd/uvx.cmd，Popen 直呼 "npx" 会 WinError 2；
+            # shutil.which 自动解析出带扩展名的真实路径（找不到时保持原值，交给后面的报错兜底）
+            import shutil as _shutil
+            resolved = _shutil.which(cmd) or cmd
             proc = subprocess.Popen(
-                [cmd] + list(srv.get("args") or []),
+                [resolved] + list(srv.get("args") or []),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 cwd=srv.get("cwd") or None,
