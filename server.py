@@ -1396,19 +1396,25 @@ class Handler(BaseHTTPRequestHandler):
             "vision": cfg.get("vision") if isinstance(cfg.get("vision"), bool) else None,
         }
 
-    # ---- 视觉模型判定：model_config.json "vision" 配置优先，模型名匹配兜底 ----
-    _VISION_HINTS = ("glm-4v", "glm-4.5v", "glm-4.6v", "glm-5.3-flash", "glm-5.3-flashx",
-                     "4o", "vision", "vl-", "claude", "gemini", "gpt-4-turbo",
-                     "qwen-vl", "doubao-vision")
+    # ---- 视觉判定（默认会看图）：不再维护"视觉白名单"——新视觉模型上线不会被名单误杀。
+    # 默认保留用户消息里的图片块原样透传，交给上游判定；仅命中"确认纯文本"名单才剥离
+    # （纯文本模型收到 image_url 会上游报错 1210，提前剥离是为了给模型一句可读提示）。
+    # model_config.json / 环境变量的显式 vision 配置仍是最高权威（True 强制保留 / False 强制剥离）。
+    _TEXT_ONLY_HINTS = ("glm-4-flash", "glm-4.7-flash", "glm-4-plus", "glm-4-air",
+                        "deepseek", "moonshot", "kimi", "qwq", "qwen-plus", "qwen-turbo")
 
     @classmethod
     def _model_is_vision(cls, model, up=None):
-        """是否保留用户消息里的图片多模态块。
-        优先级：model_config.json / 环境变量的显式 vision 开关 > 模型名匹配。
-        名字匹配不可靠（如自定义别名、中转站改名），显式配置是唯一权威来源。"""
+        """是否保留用户消息里的图片多模态块。默认 True（透传）。
+        显式 vision 配置 > 确认纯文本名单剥离 > 默认透传。"""
         if up is not None and isinstance(up.get("vision"), bool):
             return up["vision"]
-        return any(h in (model or "").lower() for h in cls._VISION_HINTS)
+        t = (model or "").lower()
+        if "glm-5.3" in t and "flash" not in t:
+            return False    # glm-5.3（不带 flash）是纯文本模型
+        if any(h in t for h in cls._TEXT_ONLY_HINTS):
+            return False
+        return True
 
     def handle_openai_chat(self):
         """POST /v1/chat/completions —— 标准 OpenAI 协议（流式/非流式）。
