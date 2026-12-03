@@ -1397,8 +1397,9 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     # ---- 视觉模型判定：model_config.json "vision" 配置优先，模型名匹配兜底 ----
-    _VISION_HINTS = ("glm-4v", "glm-4.5v", "glm-4.6v", "4o", "vision", "vl-",
-                     "claude", "gemini", "gpt-4-turbo", "qwen-vl", "doubao-vision")
+    _VISION_HINTS = ("glm-4v", "glm-4.5v", "glm-4.6v", "glm-5.3-flash", "glm-5.3-flashx",
+                     "4o", "vision", "vl-", "claude", "gemini", "gpt-4-turbo",
+                     "qwen-vl", "doubao-vision")
 
     @classmethod
     def _model_is_vision(cls, model, up=None):

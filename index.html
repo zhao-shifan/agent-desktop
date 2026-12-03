@@ -3631,16 +3631,24 @@ async function drawFallbackFromText(full, el){
   }
   if(!prompt) return false;
   setStatus("🎨 识别到画图请求，正在调用 CogView-3-Flash 生图…");
+  // 生图规则同 generateImage：当前模型能生图就用当前模型，否则回退智谱免费 CogView
+  const IMGGEN_RE = /(seedream|cogview|dall|gpt-image|flux|stable|midjourney)/i;
   const PaaS = "https://open.bigmodel.cn/api/paas/v4";
-  let ib = String(cfg.baseUrl||"").replace(/\/+$/,""), ik = cfg.apiKey;
-  if(ib !== PaaS){
-    const bk = cfg.keyStore && cfg.keyStore[PaaS];
-    if(!bk) return false;
-    ib = PaaS; ik = bk;
+  let ib, ik, im;
+  if(IMGGEN_RE.test(cfg.model)){
+    ib = cfg.baseUrl; ik = cfg.apiKey; im = cfg.model;
+  } else {
+    ib = String(cfg.baseUrl||"").replace(/\/+$/,"");
+    if(ib !== PaaS){
+      const bk = cfg.keyStore && cfg.keyStore[PaaS];
+      if(!bk) return false;
+      ib = PaaS; ik = bk;
+    }
+    im = "cogview-3-flash";
   }
   try{
     const r = await fetch("/api/image",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({baseUrl:ib, apiKey:ik, prompt})});
+      body:JSON.stringify({baseUrl:ib, apiKey:ik, prompt, model:im})});
     const d = await r.json();
     if(d.error) throw new Error(d.error);
     const src = d.url || ("data:image/png;base64,"+d.b64);
@@ -3688,23 +3696,30 @@ async function generateImage(prompt){
     el.classList.remove("cursor");
     el.innerHTML = `<div style="font-size:12px;color:var(--dim);margin-bottom:8px;line-height:1.6">✍️ 画面描述：${esc(finalPrompt)}</div><div class="cursor">🎨 正在生成图片，请稍等（约 5-15 秒）…</div>`;
     setStatus("正在调用 CogView-3-Flash 生图…");
-    // 生图固定走智谱普通端点（CogView 不在 Coding Plan 模型列表里）：
-    // 当前是普通智谱就用当前 Key；当前是 Coding/其他平台则回退到之前存过的普通智谱 Key
+    // 生图规则：当前模型本身能生图（豆包 Seedream / CogView 等文生图模型）就直接用当前模型；
+    // 不能生图 → 回退智谱免费 CogView-3-Flash（普通端点，与 Coding Plan 是分开的两把 Key）
+    const IMGGEN_RE = /(seedream|cogview|dall|gpt-image|flux|stable|midjourney)/i;
     const PaaS = "https://open.bigmodel.cn/api/paas/v4";
-    let ib = String(cfg.baseUrl||"").replace(/\/+$/,""), ik = cfg.apiKey;
-    if(ib !== PaaS){
-      const bk = cfg.keyStore && cfg.keyStore[PaaS];
-      if(!bk) throw new Error("文生图需要智谱普通 API Key（CogView-3-Flash，与 Coding Plan 是分开的两把）：请到设置里选「GLM-Flash（免费）」填一次智谱 Key");
-      ib = PaaS; ik = bk;
+    let ib, ik, im;
+    if(IMGGEN_RE.test(cfg.model)){
+      ib = cfg.baseUrl; ik = cfg.apiKey; im = cfg.model;
+    } else {
+      ib = String(cfg.baseUrl||"").replace(/\/+$/,"");
+      if(ib !== PaaS){
+        const bk = cfg.keyStore && cfg.keyStore[PaaS];
+        if(!bk) throw new Error("当前模型不能生图，回退 CogView 需要智谱普通 API Key（与 Coding Plan 是分开的两把）：请到设置里选「GLM-Flash（免费）」填一次智谱 Key");
+        ib = PaaS; ik = bk;
+      }
+      im = "cogview-3-flash";
     }
     const r = await fetch("/api/image",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({baseUrl:ib, apiKey:ik, prompt:finalPrompt})});
+      body:JSON.stringify({baseUrl:ib, apiKey:ik, prompt:finalPrompt, model:im})});
     const d = await r.json();
     if(d.error) throw new Error(d.error);
     const src = d.url || ("data:image/png;base64,"+d.b64);
     el.innerHTML = `<div style="font-size:12px;color:var(--dim);margin-bottom:8px;line-height:1.6">✍️ 画面描述：${esc(finalPrompt)}</div>`
       + genimgHtml(src)
-      + `<div style="font-size:11.5px;color:var(--dim);margin-top:6px">🖼️ 由 CogView-3-Flash 免费生成 · 点击图片可放大预览/下载（可选择带/不带「AI 生成」标识）</div>`;
+      + `<div style="font-size:11.5px;color:var(--dim);margin-top:6px">🖼️ 由 ${esc(im)} 生成 · 点击图片可放大预览/下载（可选择带/不带「AI 生成」标识）</div>`;
     renderMsgNav();
     history.push({role:"assistant", content:`[已为你生成图片 🖼️]\n\n![生成图片](${d.url||"local"})\n\n画面描述：${finalPrompt}`});
     const c2 = curChat(); c2.messages = JSON.parse(JSON.stringify(history)); save();

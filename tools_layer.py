@@ -1610,8 +1610,9 @@ def set_api_ctx(base, key, model):
                      "model": model or ""})
 
 
-_VISION_HINTS = ("glm-4v", "glm-4.5v", "glm-4.6v", "4o", "vision", "vl-",
-                 "claude", "gemini", "gpt-4-turbo", "qwen-vl", "doubao-vision")
+_VISION_HINTS = ("glm-4v", "glm-4.5v", "glm-4.6v", "glm-5.3-flash", "glm-5.3-flashx",
+                 "4o", "vision", "vl-", "claude", "gemini", "gpt-4-turbo",
+                 "qwen-vl", "doubao-vision")
 
 
 def _api_post(path, body, timeout=120):
